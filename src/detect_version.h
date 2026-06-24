@@ -4,7 +4,10 @@
 struct sqlite_version {
 	int number;            /* e.g. 3046001, -1 if unknown */
 	char triple[16];       /* "3.46.1" */
-	char source_id[64];    /* "2024-08-13 09:16:08 c9c2..." or "" */
+	char source_id[96];    /* "2024-08-13 09:16:08 <64-hex>" (full source id) or "" */
+	unsigned long step_offset; /* file offset of sqlite3_step for a stripped
+				    * static build, from the build DB; 0 if the
+				    * symbol is present or the build is unknown */
 };
 
 /* Detect the SQLite version embedded in an ELF file (a libsqlite3.so or a

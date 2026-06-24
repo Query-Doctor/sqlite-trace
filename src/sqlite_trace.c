@@ -248,16 +248,32 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
+	/* Two ways to locate sqlite3_step in the target:
+	 *  - by symbol name (func_name): works for a dynamic libsqlite3.so and any
+	 *    build that exports the symbol; libbpf resolves the offset from .dynsym
+	 *    / .symtab.
+	 *  - by file offset (func_offset): required for stripped, statically-linked
+	 *    embedders (fossil, language runtimes) where no sqlite3_step symbol
+	 *    exists. The offset comes from the build DB keyed on SOURCE_ID.
+	 * When the build DB supplied a step_offset, attach by offset with no
+	 * func_name; otherwise fall back to name resolution. */
+	const char *step_name = ver.step_offset ? NULL : "sqlite3_step";
+	unsigned long step_off = ver.step_offset;	/* 0 => libbpf uses func_name */
+
+	if (ver.step_offset)
+		fprintf(stderr, "no sqlite3_step symbol; attaching by offset 0x%lx\n",
+			ver.step_offset);
+
 	/* LINK attach mode registers a true inode-wide uprobe so it fires for
 	 * processes that start AFTER attach, not just ones already running. The
 	 * default (PERF) mode only covers already-mapped processes for pid == -1. */
 	LIBBPF_OPTS(bpf_uprobe_opts, uopts,
-		    .func_name = "sqlite3_step",
+		    .func_name = step_name,
 		    .retprobe = false,
 		    .attach_mode = PROBE_ATTACH_MODE_LINK);
 
 	link = bpf_program__attach_uprobe_opts(
-		skel->progs.handle_step, pid, target_path, 0, &uopts);
+		skel->progs.handle_step, pid, target_path, step_off, &uopts);
 	if (!link) {
 		fprintf(stderr, "attach uprobe failed: %d (%s)\n",
 			-errno, strerror(errno));
@@ -268,12 +284,12 @@ int main(int argc, char **argv)
 	/* Return probe on the same function: captures the sqlite3_step return code
 	 * so the BPF side can count rows and flush one event per execution. */
 	LIBBPF_OPTS(bpf_uprobe_opts, ret_uopts,
-		    .func_name = "sqlite3_step",
+		    .func_name = step_name,
 		    .retprobe = true,
 		    .attach_mode = PROBE_ATTACH_MODE_LINK);
 
 	ret_link = bpf_program__attach_uprobe_opts(
-		skel->progs.handle_step_ret, pid, target_path, 0, &ret_uopts);
+		skel->progs.handle_step_ret, pid, target_path, step_off, &ret_uopts);
 	if (!ret_link) {
 		fprintf(stderr, "attach uretprobe failed: %d (%s)\n",
 			-errno, strerror(errno));

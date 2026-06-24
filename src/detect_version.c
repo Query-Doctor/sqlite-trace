@@ -1,4 +1,5 @@
 #include "detect_version.h"
+#include "build_db.h"
 #include <ctype.h>
 #include <fcntl.h>
 #include <gelf.h>
@@ -107,7 +108,9 @@ static int scan_rodata(const char *path, struct sqlite_version *v) {
     if (sscanf(p, "%4d-%2d-%2d %2d:%2d:%2d", &y, &mo, &d, &h, &mi, &s) != 6)
       continue;
     const char *hex = p + 20; /* after "YYYY-MM-DD HH:MM:SS " */
-    while (hexlen < 41 && isxdigit((unsigned char)hex[hexlen]))
+    /* SHA1 source ids are 40 hex; modern SHA3-256 ones are 64. Capture the
+     * full run so the source_id matches the build DB exactly. */
+    while (hexlen < 65 && isxdigit((unsigned char)hex[hexlen]))
       hexlen++;
     if (hexlen < 40)
       continue;
@@ -158,9 +161,20 @@ int detect_sqlite_version(const char *path, struct sqlite_version *v) {
   /* Tier 2: SOURCE_ID scan (always; fills source_id, and triple if tier 1
    * missed) */
   scan_rodata(path, v);
-  if (v->number < 0 && v->source_id[0]) {
-    /* SOURCE_ID alone doesn't carry the triple; leave number=-1 but we
-     * still have a unique build id the loader can map to a BTF blob. */
+
+  /* Tier 3: map the SOURCE_ID to a known build. This is the path stripped,
+   * statically-linked embedders (fossil, language runtimes) take: tier 1 found
+   * no sqlite3_version symbol so number is still -1, and SOURCE_ID alone does
+   * not encode the version triple. The build DB supplies both the version
+   * number (to select the BTF blob) and the sqlite3_step file offset (to attach
+   * a uprobe without a symbol). */
+  if (v->source_id[0]) {
+    const struct build_entry *be = build_db_lookup(v->source_id);
+    if (be) {
+      if (v->number < 0)
+        v->number = be->number;
+      v->step_offset = be->step_offset;
+    }
   }
 
   return (v->number >= 0 || v->source_id[0]) ? 0 : -1;
@@ -180,11 +194,13 @@ int main(int argc, char **argv) {
       continue;
     }
     if (v.number >= 0)
-      printf("  version: %s (%d)\n", v.triple, v.number);
+      printf("  version: %s (%d)\n", v.triple[0] ? v.triple : "?", v.number);
     else
       printf("  version: unknown triple\n");
     if (v.source_id[0])
       printf("  source_id: %s\n", v.source_id);
+    if (v.step_offset)
+      printf("  step_offset: 0x%lx\n", v.step_offset);
   }
   return 0;
 }

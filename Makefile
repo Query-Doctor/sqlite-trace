@@ -52,8 +52,8 @@ $(VMLINUX): | $(BUILD)
 $(BTF_DIR): gen_btf.sh
 	OUT_DIR=$(BTF_DIR) ./gen_btf.sh
 
-$(DETECT): $(SRC)/detect_version.c | $(BUILD)
-	$(CC) $(CFLAGS) -DDETECT_MAIN $< -lelf -o $@
+$(DETECT): $(SRC)/detect_version.c $(SRC)/build_db.c | $(BUILD)
+	$(CC) $(CFLAGS) -DDETECT_MAIN $(SRC)/detect_version.c $(SRC)/build_db.c -lelf -o $@
 
 $(MERGE): $(SRC)/merge_btf.c | $(BUILD)
 	$(CC) $(CFLAGS) $< -lbpf -lelf -lz -o $@
@@ -64,8 +64,8 @@ $(SQL_BPF_OBJ): $(SRC)/sqlite_trace.bpf.c $(SRC)/sqlite_trace.h $(VMLINUX)
 $(SQL_SKEL): $(SQL_BPF_OBJ)
 	$(BPFTOOL) gen skeleton $< > $@
 
-TRACE_HELPERS := $(SRC)/detect_version.c $(SRC)/target_resolve.c $(SRC)/btf_merge.c \
-	$(SRC)/app_context.c
+TRACE_HELPERS := $(SRC)/detect_version.c $(SRC)/build_db.c $(SRC)/target_resolve.c \
+	$(SRC)/btf_merge.c $(SRC)/app_context.c
 
 $(SQL_TRACE): $(SRC)/sqlite_trace.c $(SRC)/sqlite_trace.h $(TRACE_HELPERS) $(SQL_SKEL)
 	$(CC) $(CFLAGS) -I$(BUILD) -I$(SRC) $(SRC)/sqlite_trace.c $(TRACE_HELPERS) \
