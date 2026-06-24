@@ -1,0 +1,24 @@
+minimumLimaVersion: 2.0.0
+
+images:
+- location: https://cloud-images.ubuntu.com/releases/questing/release/ubuntu-25.10-server-cloudimg-amd64.img
+  arch: x86_64
+- location: https://cloud-images.ubuntu.com/releases/questing/release/ubuntu-25.10-server-cloudimg-arm64.img
+  arch: aarch64
+
+mounts:
+- location: "~"
+- location: "/Users/xetera/projects/sqlite-hook"
+  writable: true
+
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq \
+      clang llvm libelf-dev zlib1g-dev libbpf-dev \
+      linux-tools-common linux-tools-$(uname -r) \
+      build-essential pkg-config git
