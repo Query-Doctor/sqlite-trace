@@ -197,10 +197,30 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* 2. Detect the SQLite version of that file. */
+	/* 2. Detect the SQLite version and linkage flavor of that file. */
 	struct sqlite_version ver;
-	if (detect_sqlite_version(target_path, &ver) != 0 || ver.number < 0) {
-		fprintf(stderr, "could not detect SQLite version in %s\n", target_path);
+	if (detect_sqlite_version(target_path, &ver) != 0) {
+		fprintf(stderr, "no SQLite found in %s\n", target_path);
+		return 1;
+	}
+
+	/* Refuse the pure-Go transpilation explicitly: it has SQLite's source
+	 * strings (so detection succeeds) but no C sqlite3_step function to attach a
+	 * uprobe to, a Go calling convention, and a Go-side Vdbe layout. Reporting
+	 * it beats attaching to a wrong offset and emitting garbage. */
+	if (ver.flavor == SQLITE_FLAVOR_MODERNC) {
+		fprintf(stderr,
+			"%s uses modernc.org/sqlite (pure-Go SQLite). There is no C\n"
+			"sqlite3_step to attach a uprobe to, so this backend cannot trace it.\n"
+			"Detected SQLite source: %s\n",
+			target_path, ver.source_id);
+		return 1;
+	}
+
+	if (ver.number < 0) {
+		fprintf(stderr, "could not determine SQLite version in %s "
+			"(source_id %s not in build DB)\n",
+			target_path, ver.source_id[0] ? ver.source_id : "unknown");
 		return 1;
 	}
 

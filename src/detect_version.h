@@ -1,6 +1,29 @@
 #ifndef DETECT_VERSION_H
 #define DETECT_VERSION_H
 
+/* How SQLite is built into the target, which decides whether (and how) a uprobe
+ * on sqlite3_step can attach:
+ *   SQLITE_FLAVOR_NONE     no SQLite found at all (not a target)
+ *   SQLITE_FLAVOR_C        real C SQLite -- a dynamic libsqlite3.so, a vendored
+ *                          amalgamation (fossil), or a cgo/Rust binary linking
+ *                          the C library (mattn/go-sqlite3, rusqlite). The
+ *                          opcode interpreter's error strings are referenced
+ *                          from machine code, sqlite3_step is a normal C
+ *                          function, and the C-amalgamation BTF describes Vdbe.
+ *                          THIS is the hookable case.
+ *   SQLITE_FLAVOR_MODERNC  modernc.org/sqlite, the pure-Go transpilation. The
+ *                          SQLite source strings (incl. SOURCE_ID) are present
+ *                          as data, but there is no C sqlite3_step function: the
+ *                          transpiled code is Go with Go calling conventions and
+ *                          a Go-side Vdbe layout. The C uprobe backend cannot
+ *                          hook it; reported so the tool refuses cleanly instead
+ *                          of attaching to a wrong offset. */
+enum sqlite_flavor {
+	SQLITE_FLAVOR_NONE = 0,
+	SQLITE_FLAVOR_C,
+	SQLITE_FLAVOR_MODERNC,
+};
+
 struct sqlite_version {
 	int number;            /* e.g. 3046001, -1 if unknown */
 	char triple[16];       /* "3.46.1" */
@@ -8,7 +31,10 @@ struct sqlite_version {
 	unsigned long step_offset; /* file offset of sqlite3_step for a stripped
 				    * static build, from the build DB; 0 if the
 				    * symbol is present or the build is unknown */
+	enum sqlite_flavor flavor; /* how SQLite is linked; gates hookability */
 };
+
+const char *sqlite_flavor_name(enum sqlite_flavor f);
 
 /* Detect the SQLite version embedded in an ELF file (a libsqlite3.so or a
  * statically-linked binary). Two-tier: exported sqlite3_version symbol first,

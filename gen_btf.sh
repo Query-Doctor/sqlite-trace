@@ -14,6 +14,7 @@ CFLAGS="${CFLAGS:--g -O1 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE}"
 
 # version<TAB>amalgamation-year (year is the path component sqlite.org uses)
 VERSIONS=(
+	"3530000	2025"
 	"3500000	2025"
 	"3460100	2024"
 	"3400000	2022"

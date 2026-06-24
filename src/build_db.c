@@ -20,6 +20,22 @@ static const struct build_entry builds[] = {
 	 * symbol, so no offset is needed; recorded for version selection. */
 	{ "2025-05-29 14:26:00 dfc790f998f450d9c35e3ba1c8c89c17466cb559f87b0239e4aab9d34e28f742",
 	  3500000, 0 },
+
+	/* authelia v4.39.20 (linux-arm64) embeds SQLite 3.53.0 via
+	 * mattn/go-sqlite3 v1.14.44. Stripped Go PIE: no symbol. The opcode
+	 * interpreter is inlined into sqlite3_step; offset found by the structural
+	 * resolver (tools/resolve_step.py) and verified live -- arg0->zSql at byte
+	 * 248 reads the executed SQL. Same source-id as the 3.53.0 release. */
+	{ "2026-04-09 11:41:38 4525003a53a7fc63ca75c59b22c79608659ca12f0131f52c18637f829977f20b",
+	  3053000, 0x17360f0 },
+
+	/* atuin v18.16.1 (aarch64-unknown-linux-gnu) embeds SQLite 3.46.0 via
+	 * rusqlite (bundled) behind sqlx. Stripped Rust PIE, LLVM-built: no symbol,
+	 * exec inlined into sqlite3_step. Offset from the structural resolver,
+	 * verified live (zSql@248 reads sqlx migration SQL). 3.46.0 and the bundled
+	 * 3.46.1 BTF share the Vdbe layout, so sqlite-3046001.btf is reused. */
+	{ "2024-05-23 13:25:27 96c92aba00c8375bc32fafcdf12429c58bd8aabfcadab6683e35bbb9cdebf19e",
+	  3046001, 0x13534e0 },
 };
 
 const struct build_entry *build_db_lookup(const char *source_id)
