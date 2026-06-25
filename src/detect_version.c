@@ -1,5 +1,5 @@
 #include "detect_version.h"
-#include "build_db.h"
+#include "resolve_step.h"
 #include <ctype.h>
 #include <fcntl.h>
 #include <gelf.h>
@@ -47,6 +47,35 @@ static int find_version_symbol(Elf *elf, GElf_Addr *addr, GElf_Word *shndx) {
     }
   }
   return -1;
+}
+
+/* Is sqlite3_step exported as a DEFINED function symbol? If so, libbpf can
+ * attach the uprobe by name and no offset resolution is needed. A UND (import)
+ * entry -- e.g. newsboat importing it from libsqlite3.so -- does not count; the
+ * defining shared object is where the real symbol lives. */
+static int has_step_symbol(Elf *elf) {
+  Elf_Scn *scn = NULL;
+  while ((scn = elf_nextscn(elf, scn)) != NULL) {
+    GElf_Shdr sh;
+    if (gelf_getshdr(scn, &sh) == NULL)
+      continue;
+    if (sh.sh_type != SHT_SYMTAB && sh.sh_type != SHT_DYNSYM)
+      continue;
+    Elf_Data *data = elf_getdata(scn, NULL);
+    int n = sh.sh_size / sh.sh_entsize;
+    for (int i = 0; i < n; i++) {
+      GElf_Sym sym;
+      if (gelf_getsym(data, i, &sym) == NULL)
+        continue;
+      if (sym.st_shndx == SHN_UNDEF)
+        continue; /* import, not a definition */
+      const char *nm = elf_strptr(elf, sh.sh_link, sym.st_name);
+      if (nm && strcmp(nm, "sqlite3_step") == 0 &&
+          GELF_ST_TYPE(sym.st_info) == STT_FUNC)
+        return 1;
+    }
+  }
+  return 0;
 }
 
 /* Read the string the version symbol points at, by mapping the section that
@@ -123,8 +152,59 @@ static int scan_rodata(const char *path, struct sqlite_version *v) {
     break;
   }
 
+  /* Deliberately NOT recovering the version from a free-floating "3.NN.NN"
+   * string here. A fat statically-linked binary (e.g. codex, which bundles
+   * sqlx-sqlite among many crates) contains unrelated "3.x.y" tokens, and a
+   * first-match scan picks the wrong one — codex's real 3.51.3 was misread as a
+   * dependency's "3.6.3", selecting a wildly wrong BTF blob. The SOURCE_ID
+   * captured above is the only reliable per-build identity; the version number
+   * is resolved from it via the build manifest (lookup_source_id_version). */
   munmap(m, st.st_size);
   return found;
+}
+
+/* Resolve a SOURCE_ID to its SQLITE_VERSION_NUMBER using the build manifest
+ * (OUT_DIR/sqlite-sources.tsv from gen_btf.sh), whose lines are
+ * "<date> <hash>\t<number>". Returns the number, or -1 if unresolved.
+ *
+ * Match on the date alone — the fixed-width "YYYY-MM-DD HH:MM:SS" prefix (19
+ * chars). It is the only part of the SOURCE_ID that is reliably intact in the
+ * target binary: it is unique per release down to the second (verified across
+ * the whole built set, no collisions), and being fixed-width it needs no NUL
+ * terminator to delimit. The hash is deliberately NOT used to match. The
+ * linker's read-only string merging (SHF_MERGE) can drop the NUL after the
+ * SOURCE_ID and butt an unrelated string against it, so reading the hash "until
+ * NUL" runs past the real digest into foreign bytes — e.g. /usr/bin/sqlite3
+ * yields "...f69aalt1", whose hex tail diverges from the canonical hash. A hash
+ * comparison would then wrongly reject the correct version, so the date carries
+ * the identity by itself. */
+static int lookup_source_id_version(const char *manifest, const char *src_id) {
+  if (!manifest || !src_id)
+    return -1;
+  /* The date is the first 19 chars of the SOURCE_ID ("YYYY-MM-DD HH:MM:SS"). */
+  if (strlen(src_id) < 19)
+    return -1;
+  const char *want_date = src_id;
+
+  FILE *f = fopen(manifest, "r");
+  if (!f)
+    return -1;
+
+  int number = -1;
+  char line[256];
+  while (fgets(line, sizeof(line), f)) {
+    /* line: "<date> <hash>\t<number>\n"; compare only the 19-char date prefix. */
+    char *tab = strchr(line, '\t');
+    if (!tab)
+      continue;
+    *tab = '\0';
+    if (strlen(line) < 19 || strncmp(line, want_date, 19) != 0)
+      continue;
+    number = atoi(tab + 1);
+    break;
+  }
+  fclose(f);
+  return number;
 }
 
 const char *sqlite_flavor_name(enum sqlite_flavor f) {
@@ -288,7 +368,8 @@ static enum sqlite_flavor classify_flavor(const char *path) {
   return flavor;
 }
 
-int detect_sqlite_version(const char *path, struct sqlite_version *v) {
+int detect_sqlite_version(const char *path, const char *manifest,
+                          struct sqlite_version *v) {
   memset(v, 0, sizeof(*v));
   v->number = -1;
 
@@ -305,60 +386,86 @@ int detect_sqlite_version(const char *path, struct sqlite_version *v) {
     return -1;
   }
 
-  /* Tier 1: symbol */
+  /* Tier 1: symbols. The sqlite3_version data symbol gives the version triple;
+   * a defined sqlite3_step function symbol means libbpf can attach by name (no
+   * offset resolution needed). */
   GElf_Addr addr;
   GElf_Word shndx;
+  int version_symbol = 0;
   if (find_version_symbol(elf, &addr, &shndx) == 0) {
     char tmp[16];
     if (read_string_at_vaddr(elf, addr, shndx, tmp, sizeof(tmp)) == 0 &&
         parse_triple(tmp, &v->number) == 0) {
       strncpy(v->triple, tmp, sizeof(v->triple));
+      version_symbol = 1;
     }
   }
+  int step_symbol = has_step_symbol(elf);
 
   elf_end(elf);
   close(fd);
 
-  /* Tier 2: SOURCE_ID scan (always; fills source_id, and triple if tier 1
-   * missed) */
+  /* Tier 2: SOURCE_ID scan (always; fills source_id) */
   scan_rodata(path, v);
 
-  /* Tier 3: map the SOURCE_ID to a known build. This is the path stripped,
-   * statically-linked embedders (fossil, language runtimes) take: tier 1 found
-   * no sqlite3_version symbol so number is still -1, and SOURCE_ID alone does
-   * not encode the version triple. The build DB supplies both the version
-   * number (to select the BTF blob) and the sqlite3_step file offset (to attach
-   * a uprobe without a symbol). */
-  if (v->source_id[0]) {
-    const struct build_entry *be = build_db_lookup(v->source_id);
-    if (be) {
-      if (v->number < 0)
-        v->number = be->number;
-      v->step_offset = be->step_offset;
+  /* Tier 3: resolve the version number from the SOURCE_ID via the build
+   * manifest, the reliable path for a stripped static binary with no version
+   * symbol. Only when tier 1 didn't already yield a number from the symbol. */
+  if (v->number < 0 && v->source_id[0] && manifest) {
+    int n = lookup_source_id_version(manifest, v->source_id);
+    if (n >= 0) {
+      v->number = n;
+      if (!v->triple[0])
+        snprintf(v->triple, sizeof(v->triple), "%d.%d.%d", n / 1000000,
+                 (n / 1000) % 1000, n % 1000);
     }
   }
 
-  /* Classify the linkage so the caller knows whether a C uprobe can attach. A
-   * recovered sqlite3_version symbol (tier 1) already proves real C SQLite, so
-   * trust it; otherwise use the machine-code-xref discriminator. */
-  if (v->triple[0])
+  /* Classify the linkage so the caller knows whether a C uprobe can attach. An
+   * exported sqlite3_version/sqlite3_step symbol (tier 1) proves real C SQLite,
+   * so trust it. Otherwise use the machine-code-xref discriminator: the version
+   * triple and SOURCE_ID strings alone do NOT prove C -- modernc.org/sqlite
+   * embeds them too, since it transpiles the same source. */
+  if (version_symbol || step_symbol)
     v->flavor = SQLITE_FLAVOR_C;
   else
     v->flavor = classify_flavor(path);
+
+  /* Resolve sqlite3_step's file offset automatically for a stripped C build
+   * with no exported symbol. No external table of known binaries is needed: the
+   * structural resolver recovers the offset from the binary itself. The top
+   * candidate is sqlite3_step when the opcode interpreter is inlined into it
+   * (the common case for stripped static embedders). step_offset stays 0 when a
+   * symbol is present (libbpf resolves by name) or for non-C flavors. */
+  if (v->flavor == SQLITE_FLAVOR_C && !step_symbol) {
+    unsigned long cands[RESOLVE_MAX_CANDIDATES];
+    int n = resolve_step_offsets(path, cands);
+    if (n > 0)
+      v->step_offset = cands[0];
+  }
 
   return (v->number >= 0 || v->source_id[0]) ? 0 : -1;
 }
 
 #ifdef DETECT_MAIN
 int main(int argc, char **argv) {
-  if (argc < 2) {
-    fprintf(stderr, "usage: %s <path-to-libsqlite3.so-or-binary>\n", argv[0]);
+  const char *manifest = NULL;
+  int first = 1;
+  if (argc >= 3 && strcmp(argv[1], "--manifest") == 0) {
+    manifest = argv[2];
+    first = 3;
+  }
+  if (argc < first + 1) {
+    fprintf(stderr,
+            "usage: %s [--manifest sqlite-sources.tsv] "
+            "<path-to-libsqlite3.so-or-binary>...\n",
+            argv[0]);
     return 2;
   }
-  for (int i = 1; i < argc; i++) {
+  for (int i = first; i < argc; i++) {
     struct sqlite_version v;
     printf("%s:\n", argv[i]);
-    if (detect_sqlite_version(argv[i], &v) != 0) {
+    if (detect_sqlite_version(argv[i], manifest, &v) != 0) {
       printf("  no sqlite version found\n");
       continue;
     }

@@ -6,12 +6,36 @@
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
-/* Minimal CO-RE view of SQLite's internal Vdbe (the real sqlite3_stmt).
- * Only the fields we read need to be present; libbpf relocates their offsets
- * at load time against the version-matched BTF we pass as targ_btf.
- * The struct is marked preserve_access_index so every field access becomes
- * a CO-RE relocation rather than a hardcoded offset. */
+/* Minimal CO-RE views of SQLite's internal structs. Only the fields we read need
+ * to be present; libbpf relocates their offsets at load time against the
+ * version-matched BTF we pass as targ_btf, matching fields by NAME. Each struct
+ * is marked preserve_access_index so every field access becomes a CO-RE
+ * relocation rather than a hardcoded offset. Field names must match SQLite's. */
+struct Pager {
+	char *zFilename;
+} __attribute__((preserve_access_index));
+
+struct BtShared {
+	struct Pager *pPager;
+} __attribute__((preserve_access_index));
+
+struct Btree {
+	struct BtShared *pBt;
+} __attribute__((preserve_access_index));
+
+/* Db is the aDb[] element: { zDbSName, pBt, ... }. We read aDb[0] (the "main"
+ * database) and follow its btree to the pager filename. */
+struct Db {
+	char *zDbSName;
+	struct Btree *pBt;
+} __attribute__((preserve_access_index));
+
+struct sqlite3 {
+	struct Db *aDb;
+} __attribute__((preserve_access_index));
+
 struct Vdbe {
+	struct sqlite3 *db;
 	char *zSql;
 	unsigned int btreeMask;
 } __attribute__((preserve_access_index));
@@ -87,6 +111,7 @@ struct step_acc {
 	__u32 sql_state;	/* enum sql_state */
 	__s32 stack_id;		/* user stack captured at the first step (call-site) */
 	char sql[MAX_SQL];
+	char db_path[MAX_DB_PATH]; /* target db file: db->aDb[0].pBt->pBt->pPager->zFilename */
 };
 
 struct {
@@ -123,6 +148,178 @@ struct {
 	__type(key, __u64);		/* pid_tgid */
 	__type(value, struct inflight_step);
 } inflight SEC(".maps");
+
+/* SQL text captured at sqlite3_prepare_v2 time, keyed by the prepared stmt
+ * pointer. Recovers SQL for executions where stmt->zSql is NULL at step time —
+ * statements prepared without SAVESQL, FTS5/trigger sub-statements, etc. The
+ * stmt pointer is only known at prepare *return* (written to *ppStmt), so the
+ * entry probe stashes (zSql, ppStmt) per-thread and the return probe resolves
+ * the pointer and stores the text here. Entries are refreshed on every prepare;
+ * a reused stmt pointer is always re-prepared before it is stepped, so the entry
+ * is current by the time handle_step reads it. */
+struct prepared_sql {
+	char sql[MAX_SQL];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u64);		/* stmt pointer */
+	__type(value, struct prepared_sql);
+} prepared SEC(".maps");
+
+/* Same oversized-value trick as acc_zero: a zeroed per-CPU template to seed
+ * prepared entries without a prepared_sql on the BPF stack. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct prepared_sql);
+} prepared_zero SEC(".maps");
+
+/* Per-thread stash for in-flight sqlite3_prepare calls. The entry probe has zSql
+ * and ppStmt but not the resulting stmt pointer, which is written to *ppStmt only
+ * when the call returns. sqlite3_prepare RECURSES: compiling CREATE TABLE (and
+ * any statement that triggers a schema load) prepares nested sqlite_master reads
+ * on the SAME thread, before the outer prepare returns. A single per-thread slot
+ * would be overwritten by the nested prepares, losing the outer statement's SQL.
+ * So we keep a per-thread STACK: entry pushes, the LIFO return pops, naturally
+ * pairing each return with its own entry. Depth 8 — schema-init nesting is 1-2
+ * levels; trigger/vtab chains stay well under 8. Overflow just drops capture for
+ * that (very deep) statement, never corrupts a sibling. */
+#define PREP_STACK_DEPTH 8
+
+struct inflight_prepare {
+	__u64 zsql;		/* const char *zSql argument */
+	__u64 ppstmt;		/* sqlite3_stmt **ppStmt argument */
+};
+
+struct prepare_stack {
+	__u32 depth;		/* number of live entries; index of the next push */
+	struct inflight_prepare frames[PREP_STACK_DEPTH];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u64);		/* pid_tgid */
+	__type(value, struct prepare_stack);
+} inflight_prepare SEC(".maps");
+
+/* Zeroed template so a new per-thread stack is seeded without putting the
+ * oversized prepare_stack on the BPF stack. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct prepare_stack);
+} prepare_stack_zero SEC(".maps");
+
+/* Push one in-flight prepare onto the calling thread's stack. Attached by symbol
+ * name, so only dynamic / symbol-bearing builds get this — stripped static
+ * embedders have no prepare symbol and no reliable way to locate the internal
+ * chokepoint structurally, so their NULL-zSql statements stay unrecovered (see
+ * handle_step / SQLSTATE_NULLPTR). https://www.sqlite.org/c3ref/prepare.html */
+static __always_inline void stash_prepare(__u64 zSql, __u64 ppStmt)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct prepare_stack *st = bpf_map_lookup_elem(&inflight_prepare, &id);
+	if (!st) {
+		__u32 zero = 0;
+		struct prepare_stack *tmpl =
+			bpf_map_lookup_elem(&prepare_stack_zero, &zero);
+		if (!tmpl)
+			return;
+		bpf_map_update_elem(&inflight_prepare, &id, tmpl, BPF_ANY);
+		st = bpf_map_lookup_elem(&inflight_prepare, &id);
+		if (!st)
+			return;
+	}
+	__u32 d = st->depth;
+	if (d >= PREP_STACK_DEPTH)	/* too deep: drop this frame, keep siblings */
+		return;
+	st->frames[d].zsql = zSql;
+	st->frames[d].ppstmt = ppStmt;
+	st->depth = d + 1;
+}
+
+/* sqlite3_prepare_v2(db, zSql, nByte, ppStmt, pzTail): ppStmt is arg4. */
+SEC("uprobe")
+int BPF_KPROBE(handle_prepare, void *db, const char *zSql, int nByte,
+	       void *ppStmt)
+{
+	stash_prepare((__u64)zSql, (__u64)ppStmt);
+	return 0;
+}
+
+/* sqlite3_prepare_v3(db, zSql, nByte, prepFlags, ppStmt, pzTail): the prepFlags
+ * argument pushes ppStmt to arg5. This is the variant modern callers (incl. the
+ * sqlite3 CLI) use, so without it DDL like CREATE TABLE is never captured. Both
+ * variants feed the same inflight stack; the shared return probe pops it.
+ * https://www.sqlite.org/c3ref/prepare.html */
+SEC("uprobe")
+int BPF_KPROBE(handle_prepare_v3, void *db, const char *zSql, int nByte,
+	       unsigned int prepFlags, void *ppStmt)
+{
+	stash_prepare((__u64)zSql, (__u64)ppStmt);
+	return 0;
+}
+
+SEC("uretprobe")
+int BPF_KRETPROBE(handle_prepare_ret, int rc)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct prepare_stack *st = bpf_map_lookup_elem(&inflight_prepare, &id);
+	if (!st || st->depth == 0)
+		return 0;
+	/* Pop: returns are LIFO with entries on one thread (it's a call stack), so
+	 * the top frame is this call's own. */
+	__u32 d = st->depth - 1;
+	st->depth = d;
+	if (d >= PREP_STACK_DEPTH)
+		return 0;	/* unreachable; satisfies the verifier's bound check */
+	__u64 zsql = st->frames[d].zsql;
+	__u64 ppstmt = st->frames[d].ppstmt;
+
+	/* A failed prepare or a NULL zSql/ppStmt has nothing usable to store. */
+	if (rc != 0 || !zsql || !ppstmt)
+		return 0;
+
+	/* *ppStmt holds the prepared stmt pointer (the same value handle_step keys
+	 * on). It lives in the traced process's memory: a user read. */
+	__u64 stmt = 0;
+	if (bpf_probe_read_user(&stmt, sizeof(stmt), (void *)ppstmt) != 0 || !stmt)
+		return 0;
+
+	__u32 zero = 0;
+	struct prepared_sql *tmpl = bpf_map_lookup_elem(&prepared_zero, &zero);
+	if (!tmpl)
+		return 0;
+	bpf_map_update_elem(&prepared, &stmt, tmpl, BPF_ANY);
+	struct prepared_sql *ps = bpf_map_lookup_elem(&prepared, &stmt);
+	if (!ps)
+		return 0;
+	bpf_probe_read_user_str(&ps->sql, sizeof(ps->sql), (void *)zsql);
+	return 0;
+}
+
+/* Fill the application-context fields of an event from current task context.
+ * Shared by every emit path (step flush, exec). */
+static __always_inline void fill_app_context(struct sql_event *e)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	e->tgid = id >> 32;
+	e->pid = (__u32)id;
+	bpf_get_current_comm(&e->comm, sizeof(e->comm));
+	__u64 uid_gid = bpf_get_current_uid_gid();
+	e->uid = (__u32)uid_gid;
+	e->gid = (__u32)(uid_gid >> 32);
+	e->cgroup_id = bpf_get_current_cgroup_id();
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	__u64 ns_id = task_ns_pid_tgid(task);
+	e->ns_pid = (__u32)ns_id;
+	e->ns_tgid = (__u32)(ns_id >> 32);
+}
 
 /* CO-RE both pt_regs (from kernel half of the merged BTF) and Vdbe (from the
  * SQLite half). The loader passes a merged kernel+sqlite BTF as btf_custom_path,
@@ -177,8 +374,18 @@ int BPF_KPROBE(handle_step, struct Vdbe *stmt)
 		const char *zsql = BPF_CORE_READ_USER(stmt, zSql);
 		acc->zsql_ptr = (__u64)zsql;
 		if (!zsql) {
-			acc->sql_state = SQLSTATE_NULLPTR;
-			acc->read_ret = 0;
+			/* stmt->zSql not retained for this statement (prepared without
+			 * SAVESQL, or an internal sub-statement). Recover the text from the
+			 * prepare hook if it captured this stmt pointer. */
+			struct prepared_sql *ps = bpf_map_lookup_elem(&prepared, &key);
+			if (ps) {
+				bpf_probe_read_kernel(&acc->sql, sizeof(acc->sql), &ps->sql);
+				acc->sql_state = SQLSTATE_FROM_PREPARE;
+				acc->read_ret = 0;
+			} else {
+				acc->sql_state = SQLSTATE_NULLPTR;
+				acc->read_ret = 0;
+			}
 		} else {
 			long r = bpf_probe_read_user_str(&acc->sql, sizeof(acc->sql), zsql);
 			acc->read_ret = (__s32)r;
@@ -193,6 +400,28 @@ int BPF_KPROBE(handle_step, struct Vdbe *stmt)
 		 * 4 bytes from the neighbouring field. Proves CO-RE relocates per
 		 * version. */
 		acc->btreeMask = BPF_CORE_READ_USER(stmt, btreeMask);
+
+		/* Target database file path. Walk the user-space chain
+		 *   stmt->db->aDb[0].pBt->pBt->pPager->zFilename
+		 * aDb[0] is the "main" database. BPF_CORE_READ_USER chains the
+		 * dereferences with per-version relocated offsets. zFilename is a
+		 * NUL-terminated path, or "" for in-memory/temp databases. Any broken
+		 * link leaves db_path empty (it was zero-seeded from the template). */
+		struct sqlite3 *db = BPF_CORE_READ_USER(stmt, db);
+		if (db) {
+			struct Db *aDb = BPF_CORE_READ_USER(db, aDb);
+			if (aDb) {
+				/* aDb is an array; aDb[0] is the first element, so the Btree
+				 * pointer is read from the base element directly. */
+				struct Btree *bt = BPF_CORE_READ_USER(aDb, pBt);
+				const char *zf = NULL;
+				if (bt)
+					zf = BPF_CORE_READ_USER(bt, pBt, pPager, zFilename);
+				if (zf)
+					bpf_probe_read_user_str(&acc->db_path,
+								sizeof(acc->db_path), zf);
+			}
+		}
 	}
 
 	return 0;
@@ -229,9 +458,9 @@ int BPF_KRETPROBE(handle_step_ret, int rc)
 	 * re-step of the same stmt starts a fresh count. */
 	struct sql_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
 	if (e) {
-		e->tgid = id >> 32;
-		e->pid = (__u32)id;
-		bpf_get_current_comm(&e->comm, sizeof(e->comm));
+		/* Application-context (pid/comm/uid/cgroup/ns), resolved from current
+		 * task context at flush; shared with the exec emit path. */
+		fill_app_context(e);
 		e->rows = acc->rows;
 		e->rc = rc;
 		e->btreeMask = acc->btreeMask;
@@ -241,24 +470,11 @@ int BPF_KRETPROBE(handle_step_ret, int rc)
 		e->read_ret = acc->read_ret;
 		e->sql_state = acc->sql_state;
 		e->stack_id = acc->stack_id;
-
-		/* Application-context, resolved from current task context at flush.
-		 * uid/gid pack into one helper return (uid low, gid high). cgroup_id is
-		 * the v2 cgroup of the current task — the userspace side maps it to a
-		 * container/pod. The namespace pid/tgid are the IDs the app itself sees,
-		 * which is what its own logs print. */
-		__u64 uid_gid = bpf_get_current_uid_gid();
-		e->uid = (__u32)uid_gid;
-		e->gid = (__u32)(uid_gid >> 32);
-		e->cgroup_id = bpf_get_current_cgroup_id();
-		struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-		__u64 ns_id = task_ns_pid_tgid(task);
-		e->ns_pid = (__u32)ns_id;
-		e->ns_tgid = (__u32)(ns_id >> 32);
 		/* acc lives in map (kernel) memory; copy the SQL into the ringbuf
 		 * reservation with a fixed-size kernel read (builtin memcpy of this
 		 * size isn't supported by the BPF backend). */
 		bpf_probe_read_kernel(&e->sql, sizeof(e->sql), &acc->sql);
+		bpf_probe_read_kernel(&e->db_path, sizeof(e->db_path), &acc->db_path);
 		bpf_ringbuf_submit(e, 0);
 	}
 

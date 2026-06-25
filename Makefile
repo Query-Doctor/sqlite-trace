@@ -29,15 +29,20 @@ LIB_VERSIONS := 3400000 3460100
 CFLAGS := -g -O2 -Wall
 BPF_CFLAGS := -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH) -I$(BUILD) -I$(SRC)
 
-.PHONY: all detect trace merge btf libs test test-prereqs clean \
-	vm-create vm-start vm-stop vm-delete vm-shell vm-test
+# Mirror DEFAULT_BTF_DIR in src/sqlite_trace.c — where the loader looks for
+# sqlite-<ver>.btf blobs when neither --btf-dir nor $SQLITE_TRACE_BTF_DIR is set.
+INSTALL_BTF_DIR ?= /usr/share/sqlite-trace/btf
+
+.PHONY: all detect resolve trace merge btf install-btf libs test test-prereqs \
+	clean vm-create vm-start vm-stop vm-delete vm-shell vm-test
 
 all: $(SQL_TRACE)
 
 detect: $(DETECT)
 trace: $(SQL_TRACE)
 merge: $(MERGE)
-btf: $(BTF_DIR)
+btf:
+	OUT_DIR=$(BTF_DIR) ./gen_btf.sh
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -45,15 +50,28 @@ $(BUILD):
 $(VMLINUX): | $(BUILD)
 	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > $@
 
-# gen_btf.sh is idempotent: it skips versions whose blob already exists, so a
-# rerun only builds newly-added versions. The directory mtime gating here is a
-# coarse guard; the real per-version skip logic lives in the script, where the
-# download-number<->version-number mapping reads naturally.
+# The `btf` phony target above always runs gen_btf.sh so a newly-released SQLite
+# version gets picked up; the script is idempotent (it skips versions whose blob
+# already exists), so a rerun only builds the new ones. This file-target exists
+# only to satisfy order-only prerequisites (libs, test-prereqs) when the dir is
+# missing — it does NOT re-poll for new versions; run `make btf` for that.
 $(BTF_DIR): gen_btf.sh
 	OUT_DIR=$(BTF_DIR) ./gen_btf.sh
 
-$(DETECT): $(SRC)/detect_version.c $(SRC)/build_db.c | $(BUILD)
-	$(CC) $(CFLAGS) -DDETECT_MAIN $(SRC)/detect_version.c $(SRC)/build_db.c -lelf -o $@
+# Copy the built blobs to the loader's compiled-in default dir so the tracer
+# resolves them without --btf-dir / $SQLITE_TRACE_BTF_DIR. Run inside the VM.
+install-btf: $(BTF_DIR)
+	mkdir -p $(INSTALL_BTF_DIR)
+	cp $(BTF_DIR)/sqlite-*.btf $(INSTALL_BTF_DIR)/
+	@echo "installed $$(ls $(BTF_DIR)/sqlite-*.btf | wc -l) blobs to $(INSTALL_BTF_DIR)"
+
+$(DETECT): $(SRC)/detect_version.c $(SRC)/resolve_step.c | $(BUILD)
+	$(CC) $(CFLAGS) -DDETECT_MAIN $(SRC)/detect_version.c $(SRC)/resolve_step.c -lelf -o $@
+
+RESOLVE := $(BUILD)/resolve_step
+$(RESOLVE): $(SRC)/resolve_step.c | $(BUILD)
+	$(CC) $(CFLAGS) -DRESOLVE_MAIN $(SRC)/resolve_step.c -lelf -o $@
+resolve: $(RESOLVE)
 
 $(MERGE): $(SRC)/merge_btf.c | $(BUILD)
 	$(CC) $(CFLAGS) $< -lbpf -lelf -lz -o $@
@@ -64,7 +82,7 @@ $(SQL_BPF_OBJ): $(SRC)/sqlite_trace.bpf.c $(SRC)/sqlite_trace.h $(VMLINUX)
 $(SQL_SKEL): $(SQL_BPF_OBJ)
 	$(BPFTOOL) gen skeleton $< > $@
 
-TRACE_HELPERS := $(SRC)/detect_version.c $(SRC)/build_db.c $(SRC)/target_resolve.c \
+TRACE_HELPERS := $(SRC)/detect_version.c $(SRC)/resolve_step.c $(SRC)/target_resolve.c \
 	$(SRC)/btf_merge.c $(SRC)/app_context.c
 
 $(SQL_TRACE): $(SRC)/sqlite_trace.c $(SRC)/sqlite_trace.h $(TRACE_HELPERS) $(SQL_SKEL)

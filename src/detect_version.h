@@ -37,8 +37,13 @@ struct sqlite_version {
 const char *sqlite_flavor_name(enum sqlite_flavor f);
 
 /* Detect the SQLite version embedded in an ELF file (a libsqlite3.so or a
- * statically-linked binary). Two-tier: exported sqlite3_version symbol first,
- * then a SOURCE_ID scan of read-only data. Returns 0 on success. */
-int detect_sqlite_version(const char *path, struct sqlite_version *v);
+ * statically-linked binary). Tiers: exported sqlite3_version symbol, then a
+ * SOURCE_ID scan of read-only data, then resolving that SOURCE_ID's date to a
+ * version number via the build manifest. `manifest` is the path to
+ * sqlite-sources.tsv (the "<date> <hash>\t<number>" table emitted alongside the
+ * BTF blobs); pass NULL to skip the manifest tier (number stays unknown for a
+ * stripped binary that has only a SOURCE_ID). Returns 0 on success. */
+int detect_sqlite_version(const char *path, const char *manifest,
+                          struct sqlite_version *v);
 
 #endif /* DETECT_VERSION_H */

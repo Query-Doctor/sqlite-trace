@@ -59,10 +59,11 @@ static void fmt_dur(__u64 ns, char *buf, size_t n)
 static const char *sql_state_name(__u32 s)
 {
 	switch (s) {
-	case SQLSTATE_OK:      return "ok";
-	case SQLSTATE_NULLPTR: return "zSql=NULL";
-	case SQLSTATE_READERR: return "readerr";
-	default:               return "?";
+	case SQLSTATE_OK:           return "ok";
+	case SQLSTATE_NULLPTR:      return "zSql=NULL";
+	case SQLSTATE_READERR:      return "readerr";
+	case SQLSTATE_FROM_PREPARE: return "from-prepare";
+	default:                    return "?";
 	}
 }
 
@@ -119,23 +120,35 @@ static int handle_event(void *ctx, void *data, size_t len)
 	char dur[16];
 	fmt_dur(e->ns, dur, sizeof(dur));
 
+	/* Target database file, or a marker when SQLite reports no path (in-memory
+	 * or temp database). */
+	const char *db = e->db_path[0] ? e->db_path : "(memory/temp)";
+
 	if (e->sql[0]) {
-		printf("[%s pid=%u stmt=0x%llx btreeMask=0x%x rows=%u rc=%d(%s) t=%s] %s\n",
-		       e->comm, e->pid, (unsigned long long)e->stmt_ptr, e->btreeMask,
-		       e->rows, e->rc, rc_name(e->rc), dur, e->sql);
+		/* SQL on its own line first so it's easy to scan; the metadata follows
+		 * indented as a secondary detail line. Text recovered from the prepare
+		 * hook (stmt->zSql was NULL) is marked so its provenance is visible. */
+		const char *src = e->sql_state == SQLSTATE_FROM_PREPARE
+				? "  [from prepare]" : "";
+		printf("\n%s%s\n", e->sql, src);
+		printf("    %s pid=%u db=%s rows=%u rc=%d(%s) t=%s stmt=0x%llx btreeMask=0x%x\n",
+		       e->comm, e->pid, db, e->rows, e->rc, rc_name(e->rc), dur,
+		       (unsigned long long)e->stmt_ptr, e->btreeMask);
 	} else {
 		/* No SQL text: show why, plus the raw pointers and read return so an
 		 * empty line can be told apart (zSql truly NULL vs. read fault vs.
 		 * non-NULL pointer to an empty string). */
-		printf("[%s pid=%u stmt=0x%llx btreeMask=0x%x rows=%u rc=%d(%s) t=%s] "
-		       "(no-sql: state=%s zsql=0x%llx read_ret=%d)\n",
-		       e->comm, e->pid, (unsigned long long)e->stmt_ptr, e->btreeMask,
-		       e->rows, e->rc, rc_name(e->rc), dur, sql_state_name(e->sql_state),
+		printf("\n(no-sql: %s zsql=0x%llx read_ret=%d)\n",
+		       sql_state_name(e->sql_state),
 		       (unsigned long long)e->zsql_ptr, e->read_ret);
+		printf("    %s pid=%u db=%s rows=%u rc=%d(%s) t=%s stmt=0x%llx btreeMask=0x%x\n",
+		       e->comm, e->pid, db, e->rows, e->rc, rc_name(e->rc), dur,
+		       (unsigned long long)e->stmt_ptr, e->btreeMask);
 	}
 
 	print_app_context(hc, e);
-	print_stack(hc, e);
+	/* Stack logging temporarily disabled. */
+	(void)print_stack;
 	return 0;
 }
 
@@ -197,9 +210,38 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* 2. Detect the SQLite version and linkage flavor of that file. */
+	/* 2. Detect the SQLite version and linkage flavor of that file. The version
+	 * number for a stripped static binary is resolved from its SOURCE_ID via the
+	 * manifest that ships beside the BTF blobs. */
+	char manifest[PATH_MAX];
+	snprintf(manifest, sizeof(manifest), "%s/sqlite-sources.tsv", btf_dir);
 	struct sqlite_version ver;
-	if (detect_sqlite_version(target_path, &ver) != 0) {
+	int detected = detect_sqlite_version(target_path, manifest, &ver);
+
+	/* A program that dynamically links SQLite (e.g. newsboat) carries no SQLite
+	 * code itself: it imports sqlite3_step/sqlite3_version as UND, so detection
+	 * either finds nothing (returns != 0) or classifies it as FLAVOR_NONE with no
+	 * hookable C symbol. In that case follow its libsqlite3 DT_NEEDED to the
+	 * shared object where the real symbol lives and re-detect against that. Only
+	 * retarget when a libsqlite3 dependency actually exists, so genuine non-C
+	 * cases (modernc) and "no SQLite at all" still fall through to their errors. */
+	if (detected != 0 || ver.flavor != SQLITE_FLAVOR_C) {
+		char resolved[PATH_MAX];
+		struct sqlite_version rver;
+		if (resolve_dynamic_libsqlite(target_path, resolved, sizeof(resolved)) == 0 &&
+		    detect_sqlite_version(resolved, manifest, &rver) == 0 &&
+		    rver.flavor == SQLITE_FLAVOR_C) {
+			fprintf(stderr,
+				"%s dynamically links SQLite; tracing %s instead\n",
+				target_path, resolved);
+			strncpy(target_path, resolved, sizeof(target_path) - 1);
+			target_path[sizeof(target_path) - 1] = '\0';
+			ver = rver;
+			detected = 0;
+		}
+	}
+
+	if (detected != 0) {
 		fprintf(stderr, "no SQLite found in %s\n", target_path);
 		return 1;
 	}
@@ -246,6 +288,10 @@ int main(int argc, char **argv)
 	struct ring_buffer *rb = NULL;
 	struct bpf_link *link = NULL;
 	struct bpf_link *ret_link = NULL;
+	struct bpf_link *prep_link = NULL;
+	struct bpf_link *prep_v3_link = NULL;
+	struct bpf_link *prep_ret_link = NULL;
+	struct bpf_link *prep_v3_ret_link = NULL;
 	struct handler_ctx hc = { .stackmap_fd = -1, .apps = NULL };
 	int err;
 
@@ -317,6 +363,57 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
+	/* Optional prepare hook: captures SQL text at prepare time, keyed by the
+	 * returned stmt pointer, so step events whose stmt->zSql is NULL (statements
+	 * prepared without SAVESQL, FTS5/trigger sub-statements) can still report
+	 * their SQL. Both public entry points are hooked — v3 is what modern callers
+	 * (incl. the sqlite3 CLI) use, and without it their statements (e.g. CREATE
+	 * TABLE) are never captured. They share one return probe via the inflight map.
+	 * Attaches by symbol name only — a stripped static embedder (fossil, cgo
+	 * authelia) exports no prepare symbol, so this is a dynamic-build feature.
+	 * Best-effort: the return probe is required, the two entry probes are not (a
+	 * build may export only one), and on total failure we log and continue. */
+	LIBBPF_OPTS(bpf_uprobe_opts, prep_uopts,
+		    .func_name = "sqlite3_prepare_v2",
+		    .retprobe = false,
+		    .attach_mode = PROBE_ATTACH_MODE_LINK);
+	prep_link = bpf_program__attach_uprobe_opts(
+		skel->progs.handle_prepare, pid, target_path, 0, &prep_uopts);
+
+	LIBBPF_OPTS(bpf_uprobe_opts, prep_v3_uopts,
+		    .func_name = "sqlite3_prepare_v3",
+		    .retprobe = false,
+		    .attach_mode = PROBE_ATTACH_MODE_LINK);
+	prep_v3_link = bpf_program__attach_uprobe_opts(
+		skel->progs.handle_prepare_v3, pid, target_path, 0, &prep_v3_uopts);
+
+	/* One return probe per entry point; uretprobes are placed per function, so v2
+	 * and v3 each need their own. Attach the return probe at whichever entry
+	 * points resolved. */
+	LIBBPF_OPTS(bpf_uprobe_opts, prep_ret_uopts,
+		    .func_name = "sqlite3_prepare_v2",
+		    .retprobe = true,
+		    .attach_mode = PROBE_ATTACH_MODE_LINK);
+	if (prep_link)
+		prep_ret_link = bpf_program__attach_uprobe_opts(
+			skel->progs.handle_prepare_ret, pid, target_path, 0,
+			&prep_ret_uopts);
+
+	LIBBPF_OPTS(bpf_uprobe_opts, prep_v3_ret_uopts,
+		    .func_name = "sqlite3_prepare_v3",
+		    .retprobe = true,
+		    .attach_mode = PROBE_ATTACH_MODE_LINK);
+	if (prep_v3_link)
+		prep_v3_ret_link = bpf_program__attach_uprobe_opts(
+			skel->progs.handle_prepare_ret, pid, target_path, 0,
+			&prep_v3_ret_uopts);
+
+	if (!prep_link && !prep_v3_link) {
+		fprintf(stderr,
+			"note: no sqlite3_prepare_v2/v3 symbol to hook; SQL for statements "
+			"with a NULL zSql won't be recovered (stripped static build).\n");
+	}
+
 	/* Context passed to every ring-buffer callback: the stackmap fd (to turn a
 	 * captured stack_id into frames) and the per-PID metadata cache. */
 	hc.stackmap_fd = bpf_map__fd(skel->maps.stackmap);
@@ -345,6 +442,10 @@ int main(int argc, char **argv)
 cleanup:
 	app_cache_free(hc.apps);
 	ring_buffer__free(rb);
+	bpf_link__destroy(prep_v3_ret_link);
+	bpf_link__destroy(prep_ret_link);
+	bpf_link__destroy(prep_v3_link);
+	bpf_link__destroy(prep_link);
 	bpf_link__destroy(ret_link);
 	bpf_link__destroy(link);
 	if (skel)
