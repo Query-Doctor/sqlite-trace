@@ -126,6 +126,41 @@ else
 	bad "expected clean 'no bundled BTF' error, got rc=$rc: '$msg'"
 fi
 
+echo "=== test 7: bound-parameter byte size reported ==="
+# The demo binds one integer to a single '?'; the tracer should report the SQL
+# text length and an 8-byte bound total (one MEM_Int) on the "in:" line.
+LD_LIBRARY_PATH="$B" SQLITE_DEMO_LOOP=1 "$B/sqlite_demo_3400000" "$B/test.db" >/dev/null 2>&1 &
+bp=$!
+sleep 0.4
+inln=$(sudo SQLITE_TRACE_BTF_DIR="$SQLITE_TRACE_BTF_DIR" \
+	timeout 3 "$TRACE" --pid "$bp" 2>/dev/null | grep -m1 -E "in: sql=[0-9]+B bound=")
+kill "$bp" 2>/dev/null
+echo "  $inln"
+if echo "$inln" | grep -qE "bound=8B" && echo "$inln" | grep -qE "vars=1 scanned=1"; then
+	ok "bound size reported (1 var, 8 bytes)"
+else
+	bad "expected 'bound=8B ... vars=1 scanned=1', got: '$inln'"
+fi
+
+echo "=== test 8: trunk-snapshot version resolved via fallback (fossil) ==="
+# fossil bundles a pre-release SQLite snapshot whose SOURCE_ID date is not an
+# official release; detection must fall back to the snapshot's own version
+# string (3.50.0 here), not fail and not pick the nearest earlier release.
+fossil_bin=$(command -v fossil || true)
+if [ -z "$fossil_bin" ]; then
+	echo "  SKIP: no fossil binary on PATH"
+else
+	dv=$("$B/detect_version" --manifest "$SQLITE_TRACE_BTF_DIR/sqlite-sources.tsv" \
+		"$fossil_bin" 2>/dev/null | grep -m1 "version:")
+	echo "  $dv"
+	num=$(echo "$dv" | grep -oE "\(([0-9]+)\)" | tr -d "()")
+	if [ -n "$num" ] && [ -f "$SQLITE_TRACE_BTF_DIR/sqlite-$num.btf" ]; then
+		ok "fossil snapshot resolved to $num with a bundled BTF"
+	else
+		bad "fossil version unresolved or no blob: '$dv'"
+	fi
+fi
+
 echo
 echo "=== summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

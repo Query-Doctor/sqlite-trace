@@ -9,6 +9,7 @@
 #include <linux/types.h>
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
+#include <bpf/btf.h>
 #include "sqlite_trace.skel.h"
 #include "sqlite_trace.h"
 #include "detect_version.h"
@@ -146,10 +147,46 @@ static int handle_event(void *ctx, void *data, size_t len)
 		       (unsigned long long)e->stmt_ptr, e->btreeMask);
 	}
 
+	/* Input size: SQL text bytes + total bound-parameter bytes. nvar_scanned <
+	 * nvar means the statement had more parameters than the kernel scan cap, so
+	 * only the first nvar_scanned were summed: bound_bytes AND the total derived
+	 * from it are lower bounds. The trailing '+' marks both as undercounts so a
+	 * partial sum is never read as the exact input size. */
+	const char *trunc = (e->nvar_scanned < e->nvar) ? "+" : "";
+	printf("    in: sql=%uB bound=%uB%s total=%uB%s (vars=%u scanned=%u)\n",
+	       e->sql_bytes, e->bound_bytes, trunc,
+	       e->sql_bytes + e->bound_bytes, trunc, e->nvar, e->nvar_scanned);
+
 	print_app_context(hc, e);
 	/* Stack logging temporarily disabled. */
 	(void)print_stack;
 	return 0;
+}
+
+/* Read the real byte size of struct Mem (== sqlite3_value) from the version-
+ * matched SQLite BTF. The BPF program steps stmt->aVar[] by this stride because
+ * its truncated CO-RE Mem view has the wrong sizeof. Returns 0 on any failure,
+ * which makes the BPF side skip the bound-byte scan rather than misread memory.
+ * https://docs.kernel.org/bpf/btf.html */
+static __u32 mem_size_from_btf(const char *sqlite_btf_path)
+{
+	struct btf *btf = btf__parse(sqlite_btf_path, NULL);
+	if (!btf)
+		return 0;
+	__u32 sz = 0;
+	/* The struct is tagged sqlite3_value; Mem is a typedef of it
+	 * (typedef struct sqlite3_value Mem). Look up the struct tag directly;
+	 * btf__resolve_size also follows the typedef if only "Mem" is found. */
+	__s32 id = btf__find_by_name_kind(btf, "sqlite3_value", BTF_KIND_STRUCT);
+	if (id < 0)
+		id = btf__find_by_name_kind(btf, "Mem", BTF_KIND_TYPEDEF);
+	if (id >= 0) {
+		long n = btf__resolve_size(btf, id);
+		if (n > 0)
+			sz = (__u32)n;
+	}
+	btf__free(btf);
+	return sz;
 }
 
 static void usage(const char *prog)
@@ -215,6 +252,26 @@ int main(int argc, char **argv)
 	 * manifest that ships beside the BTF blobs. */
 	char manifest[PATH_MAX];
 	snprintf(manifest, sizeof(manifest), "%s/sqlite-sources.tsv", btf_dir);
+
+	/* Fail loudly on a bad btf dir. Without it the SOURCE_ID->version manifest is
+	 * unreadable, so detection silently loses its fallback and a stripped/snapshot
+	 * binary mis-reports as "version not in build DB" — blaming the target for a
+	 * wrong --btf-dir. Check the directory and manifest up front so the real
+	 * cause (path typo, $HOME assumption, BTF not generated) is named directly. */
+	if (access(btf_dir, R_OK | X_OK) != 0) {
+		fprintf(stderr,
+			"BTF directory not accessible: %s\n"
+			"Set --btf-dir or $SQLITE_TRACE_BTF_DIR to the dir holding the\n"
+			"sqlite-<ver>.btf blobs (run `make btf` to generate them).\n",
+			btf_dir);
+		return 1;
+	}
+	if (access(manifest, R_OK) != 0)
+		fprintf(stderr,
+			"warning: no source-id manifest at %s; version detection for\n"
+			"         stripped/snapshot binaries (no version symbol) will fail.\n",
+			manifest);
+
 	struct sqlite_version ver;
 	int detected = detect_sqlite_version(target_path, manifest, &ver);
 
@@ -266,6 +323,18 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	/* An approximate match: the binary embeds a real SOURCE_ID, but its date is
+	 * a trunk/prerelease snapshot (e.g. fossil) with no exact release in the
+	 * build DB, so detection fell back to the nearest release at or before that
+	 * date. The selected BTF is layout-close but not guaranteed identical; warn
+	 * so a silent CO-RE mis-relocation (wrong field offset) is at least visible. */
+	if (ver.approx_btf)
+		fprintf(stderr,
+			"warning: %s embeds a non-release SQLite snapshot (source_id %s);\n"
+			"         no exact BTF, using nearest release %s. Field offsets may\n"
+			"         differ if the snapshot changed a struct after that release.\n",
+			target_path, ver.source_id, ver.triple);
+
 	/* 3. Select the bundled per-version BTF blob. */
 	char sqlite_btf[PATH_MAX];
 	snprintf(sqlite_btf, sizeof(sqlite_btf), "%s/sqlite-%d.btf", btf_dir, ver.number);
@@ -307,6 +376,15 @@ int main(int argc, char **argv)
 		err = 1;
 		goto cleanup;
 	}
+
+	/* Supply the real sizeof(Mem) so the BPF program can stride stmt->aVar[].
+	 * Must be set after open (rodata exists) and before load (rodata is frozen
+	 * into a read-only map at load). 0 => bound-byte scan disabled, sql_bytes
+	 * still reported. */
+	skel->rodata->mem_stride = mem_size_from_btf(sqlite_btf);
+	if (skel->rodata->mem_stride == 0)
+		fprintf(stderr, "warning: could not read sizeof(Mem) from %s; "
+			"bound-parameter sizes will be unavailable\n", sqlite_btf);
 
 	err = sqlite_trace_bpf__load(skel);
 	if (err) {

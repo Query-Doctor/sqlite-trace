@@ -34,11 +34,85 @@ struct sqlite3 {
 	struct Db *aDb;
 } __attribute__((preserve_access_index));
 
+/* A bound parameter slot. In SQLite this struct is tagged `sqlite3_value` and
+ * Mem is a typedef of it (src/vdbeInt.h: `typedef struct sqlite3_value Mem`),
+ * so the CO-RE view MUST use the struct tag `sqlite3_value` — a view tagged
+ * `Mem` finds only the typedef in the target BTF and the field relocation fails
+ * with "<invalid CO-RE relocation> ... struct Mem.flags". We read only flags
+ * (selects the type) and n (byte length for text/blob); their offsets are
+ * relocated by name, so the omitted fields between them don't matter.
+ * https://www.sqlite.org/draft/c3ref/value.html */
+struct sqlite3_value {
+	int n;			/* byte length of string/blob value, excludes '\0' */
+	unsigned short flags;	/* MEM_* type bits */
+} __attribute__((preserve_access_index));
+
 struct Vdbe {
 	struct sqlite3 *db;
 	char *zSql;
 	unsigned int btreeMask;
+	short nVar;			/* ynVar: number of entries in aVar[] (i16) */
+	struct sqlite3_value *aVar;	/* bound parameter values, length nVar */
 } __attribute__((preserve_access_index));
+
+/* Mem.flags type bits (stable within a version; relocation not needed — these
+ * are value tests, not field offsets). src/vdbeInt.h. */
+#define MEM_Null 0x0001
+#define MEM_Str  0x0002
+#define MEM_Int  0x0004
+#define MEM_Real 0x0008
+#define MEM_Blob 0x0010
+
+/* Hard cap on parameter slots summed per execution. Unlike the old #pragma
+ * unroll loop (which forced a small compile-time bound because every iteration
+ * was emitted inline), the scan now runs via bpf_loop(), whose body is verified
+ * ONCE regardless of trip count — so this can be large enough to cover real
+ * batch inserts (a 100-row × 11-col INSERT binds 1100+ params) without bloating
+ * the program. Still bounded so a pathological nVar can't spin unbounded; capped
+ * below SQLite's default SQLITE_MAX_VARIABLE_NUMBER (32766). nvar_scanned records
+ * the actual count so any clamp is visible. */
+#define MAX_VARS_SCAN 32768
+
+/* Real sizeof(struct sqlite3_value) in the traced SQLite, supplied by the loader
+ * at load time from the version-matched SQLite BTF. The truncated view above
+ * gives the wrong (too-small) compile-time size, so aVar[i] can't be indexed
+ * normally; we step the array by this many bytes per element instead. 0 means
+ * the loader didn't set it, in which case the bound-byte scan is skipped. */
+const volatile __u32 mem_stride = 0;
+
+/* Context for the bound-parameter scan callback. bpf_loop() invokes the callback
+ * with (index, ctx); we carry the array base, the per-element stride, the trip
+ * bound, and the running totals. base is a user pointer into the traced process;
+ * each element's flags/n are read with CO-RE user reads at base + index*stride. */
+struct var_scan_ctx {
+	char *base;		/* aVar, as a byte pointer for stride arithmetic */
+	__u32 stride;		/* real sizeof(sqlite3_value) from the loader */
+	__u32 nvar;		/* number of slots to sum */
+	__u32 bound_bytes;	/* accumulated total */
+	__u32 scanned;		/* slots actually visited */
+};
+
+/* Sum one parameter slot's byte size. Returns 0 to continue, 1 to stop the loop.
+ * bpf_loop verifies this body ONCE, so the trip count (nvar, up to thousands for
+ * a batch insert) costs nothing in program size. */
+static __u64 var_scan_cb(__u32 i, void *vctx)
+{
+	struct var_scan_ctx *c = vctx;
+	if (i >= c->nvar)
+		return 1;	/* done */
+	struct sqlite3_value *m = (struct sqlite3_value *)(c->base + (__u64)i * c->stride);
+	unsigned short flags = BPF_CORE_READ_USER(m, flags);
+	int n = BPF_CORE_READ_USER(m, n);
+	__u32 sz = 0;
+	if (flags & (MEM_Str | MEM_Blob))
+		sz = n > 0 ? (__u32)n : 0;
+	else if (flags & (MEM_Int | MEM_Real))
+		sz = 8;
+	/* MEM_Null and anything else contribute 0 */
+	c->bound_bytes += sz;
+	c->scanned = i + 1;
+	return 0;
+}
 
 /* sqlite3_step return codes we care about (stable public ABI, never change).
  * https://www.sqlite.org/rescode.html */
@@ -110,6 +184,10 @@ struct step_acc {
 	__s32 read_ret;		/* bpf_probe_read_user_str return code */
 	__u32 sql_state;	/* enum sql_state */
 	__s32 stack_id;		/* user stack captured at the first step (call-site) */
+	__u32 sql_bytes;	/* SQL text length, excludes NUL */
+	__u32 bound_bytes;	/* summed byte size of bound params (see header) */
+	__u32 nvar;		/* stmt->nVar */
+	__u32 nvar_scanned;	/* slots actually summed (clamped by MAX_VARS_SCAN) */
 	char sql[MAX_SQL];
 	char db_path[MAX_DB_PATH]; /* target db file: db->aDb[0].pBt->pBt->pPager->zFilename */
 };
@@ -394,6 +472,40 @@ int BPF_KPROBE(handle_step, struct Vdbe *stmt)
 			acc->sql_state = r < 0 ? SQLSTATE_READERR : SQLSTATE_OK;
 		}
 
+		/* SQL text byte length. bpf_probe_read_user_str returns bytes copied
+		 * INCLUDING the NUL, so the text length is read_ret - 1. For the prepare-
+		 * recovered path read_ret is 0 (we did a kernel copy, not a str read), so
+		 * sql_bytes stays 0; the SQL text is still present in acc->sql. */
+		acc->sql_bytes = acc->read_ret > 0 ? (__u32)(acc->read_ret - 1) : 0;
+
+		/* Total bytes of ALL bound parameter values. The real bound is the live
+		 * stmt->nVar (exact slot count for this statement); MAX_VARS_SCAN is only
+		 * a backstop against a garbage nVar. bpf_loop runs var_scan_cb up to that
+		 * many times with its body verified once, so even a 1000+-parameter batch
+		 * insert is summed in full without unrolling. nvar_scanned == nvar on the
+		 * normal path; a smaller value (only on the backstop clamp) flags a partial
+		 * sum. https://docs.kernel.org/bpf/bpf_iterators.html */
+		short nvar = BPF_CORE_READ_USER(stmt, nVar);
+		struct sqlite3_value *aVar = BPF_CORE_READ_USER(stmt, aVar);
+		acc->nvar = nvar > 0 ? (__u32)nvar : 0;
+		acc->bound_bytes = 0;
+		acc->nvar_scanned = 0;
+		if (aVar && nvar > 0 && mem_stride) {
+			__u32 trips = acc->nvar;
+			if (trips > MAX_VARS_SCAN)
+				trips = MAX_VARS_SCAN;
+			struct var_scan_ctx vc = {
+				.base = (char *)aVar,
+				.stride = mem_stride,
+				.nvar = trips,
+				.bound_bytes = 0,
+				.scanned = 0,
+			};
+			bpf_loop(trips, var_scan_cb, &vc, 0);
+			acc->bound_bytes = vc.bound_bytes;
+			acc->nvar_scanned = vc.scanned;
+		}
+
 		/* btreeMask genuinely moved between versions (3.40: byte 200, 3.46:
 		 * byte 204), so it's a discriminator: with the matching BTF the
 		 * relocated offset reads the real bitmask; with the wrong BTF it reads
@@ -470,6 +582,10 @@ int BPF_KRETPROBE(handle_step_ret, int rc)
 		e->read_ret = acc->read_ret;
 		e->sql_state = acc->sql_state;
 		e->stack_id = acc->stack_id;
+		e->sql_bytes = acc->sql_bytes;
+		e->bound_bytes = acc->bound_bytes;
+		e->nvar = acc->nvar;
+		e->nvar_scanned = acc->nvar_scanned;
 		/* acc lives in map (kernel) memory; copy the SQL into the ringbuf
 		 * reservation with a fixed-size kernel read (builtin memcpy of this
 		 * size isn't supported by the BPF backend). */

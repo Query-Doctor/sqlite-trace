@@ -10,6 +10,12 @@ BPFTOOL ?= bpftool
 SRC := src
 
 VMLINUX := $(BUILD)/vmlinux.h
+# The per-version BTF blobs are EXPENSIVE to regenerate (gen_btf.sh downloads and
+# compiles every SQLite release — minutes of work), so the canonical cache lives
+# OUTSIDE $(BUILD) and `clean` never touches it. $(BTF_DIR) is the consumer-facing
+# path (loader default, run_tests.sh's $B/btf): it's a symlink into the cache,
+# recreated cheaply on build. Override BTF_CACHE to relocate the persistent store.
+BTF_CACHE ?= $(CURDIR)/.btf-cache
 BTF_DIR := $(BUILD)/btf
 
 DETECT := $(BUILD)/detect_version
@@ -41,22 +47,33 @@ all: $(SQL_TRACE)
 detect: $(DETECT)
 trace: $(SQL_TRACE)
 merge: $(MERGE)
-btf:
-	OUT_DIR=$(BTF_DIR) ./gen_btf.sh
+# Generate into the persistent cache (idempotent: skips versions already built),
+# then refresh the in-build symlink that consumers read through.
+btf: | $(BTF_CACHE)
+	OUT_DIR=$(BTF_CACHE) ./gen_btf.sh
+	$(MAKE) $(BTF_DIR)
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
+$(BTF_CACHE):
+	mkdir -p $(BTF_CACHE)
+
 $(VMLINUX): | $(BUILD)
 	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > $@
 
-# The `btf` phony target above always runs gen_btf.sh so a newly-released SQLite
-# version gets picked up; the script is idempotent (it skips versions whose blob
-# already exists), so a rerun only builds the new ones. This file-target exists
-# only to satisfy order-only prerequisites (libs, test-prereqs) when the dir is
-# missing — it does NOT re-poll for new versions; run `make btf` for that.
-$(BTF_DIR): gen_btf.sh
-	OUT_DIR=$(BTF_DIR) ./gen_btf.sh
+# $(BTF_DIR) (build/btf) is a symlink to the persistent $(BTF_CACHE); clean wipes
+# build/ but the cache and this rule rebuild the link for free. The cache is
+# populated on first build via gen_btf.sh (idempotent — skips existing blobs);
+# run `make btf` to re-poll for newly-released SQLite versions. The link is
+# PHONY-rebuilt each time so a deleted build/ always gets it back, but the costly
+# blob generation only runs when the cache itself is empty.
+$(BTF_DIR): gen_btf.sh | $(BUILD) $(BTF_CACHE)
+	@if [ -z "$$(ls -A $(BTF_CACHE) 2>/dev/null)" ]; then \
+		OUT_DIR=$(BTF_CACHE) ./gen_btf.sh; \
+	fi
+	rm -rf $(BTF_DIR)
+	ln -sfn $(BTF_CACHE) $(BTF_DIR)
 
 # Copy the built blobs to the loader's compiled-in default dir so the tracer
 # resolves them without --btf-dir / $SQLITE_TRACE_BTF_DIR. Run inside the VM.
@@ -109,7 +126,7 @@ $(BUILD)/longq_demo: $(SRC)/longq_demo.c $(BUILD)/libsqlite3-3460100.so
 test-prereqs: $(SQL_TRACE) $(DETECT) $(BTF_DIR) libs $(BUILD)/longq_demo
 
 test: test-prereqs run_tests.sh
-	./run_tests.sh
+	BUILD=$(BUILD) ./run_tests.sh
 
 clean:
 	rm -rf $(BUILD)

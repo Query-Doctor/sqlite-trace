@@ -32,6 +32,11 @@ struct sqlite_version {
 				    * static build, from the build DB; 0 if the
 				    * symbol is present or the build is unknown */
 	enum sqlite_flavor flavor; /* how SQLite is linked; gates hookability */
+	int approx_btf;            /* 1 if `number` came from the nearest-date
+				    * fallback (a trunk/prerelease snapshot whose
+				    * SOURCE_ID date isn't an official release), so
+				    * the selected BTF is the closest release, not an
+				    * exact match. 0 for an exact identification. */
 };
 
 const char *sqlite_flavor_name(enum sqlite_flavor f);

@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <fcntl.h>
 #include <gelf.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,7 +113,27 @@ static int read_string_at_vaddr(Elf *elf, GElf_Addr vaddr, GElf_Word shndx,
  * "YYYY-MM-DD HH:MM:SS <40 hex>", which is baked into every build regardless
  * of linking or stripping. Returns 0 and fills source_id + triple-less number
  * is left to the caller. We also grab the bare "3.x.y" string as a bonus. */
-static int scan_rodata(const char *path, struct sqlite_version *v) {
+/* Add a parsed "3.x.y" version number to cands[] (deduped, bounded). */
+static void add_candidate(int *cands, int *ncands, int max, int num) {
+  if (num <= 0)
+    return;
+  for (int i = 0; i < *ncands; i++)
+    if (cands[i] == num)
+      return;
+  if (*ncands < max)
+    cands[(*ncands)++] = num;
+}
+
+/* scan_rodata fills v->source_id (the reliable per-build identity) and, into
+ * cands/ncands, every distinct "3.x.y" token found in read-only data. The
+ * version tokens are NOT used directly to set v->number — a fat static binary
+ * carries unrelated "3.x.y" strings from dependencies — they're only a candidate
+ * pool the SOURCE_ID-anchored snapshot fallback cross-validates against the
+ * bundled BTF blobs and the SOURCE_ID date. max_cands bounds the pool. */
+static int scan_rodata(const char *path, struct sqlite_version *v, int *cands,
+                       int *ncands, int max_cands) {
+  if (ncands)
+    *ncands = 0;
   int fd = open(path, O_RDONLY);
   if (fd < 0)
     return -1;
@@ -152,13 +173,37 @@ static int scan_rodata(const char *path, struct sqlite_version *v) {
     break;
   }
 
-  /* Deliberately NOT recovering the version from a free-floating "3.NN.NN"
-   * string here. A fat statically-linked binary (e.g. codex, which bundles
-   * sqlx-sqlite among many crates) contains unrelated "3.x.y" tokens, and a
-   * first-match scan picks the wrong one — codex's real 3.51.3 was misread as a
-   * dependency's "3.6.3", selecting a wildly wrong BTF blob. The SOURCE_ID
-   * captured above is the only reliable per-build identity; the version number
-   * is resolved from it via the build manifest (lookup_source_id_version). */
+  /* Gather every distinct "3.x.y" token as a CANDIDATE pool (not a direct
+   * answer). We never pick one by position: a fat statically-linked binary
+   * (e.g. codex, which bundles sqlx-sqlite among many crates) contains unrelated
+   * "3.x.y" tokens, and a first-match scan picked the wrong one — codex's real
+   * 3.51.3 was misread as a dependency's "3.6.3". The SOURCE_ID remains the
+   * primary identity (resolved via the manifest); these candidates are consulted
+   * only by the snapshot fallback, which keeps just the one with a matching BTF
+   * blob AND a release date near the SOURCE_ID date, rejecting the noise. */
+  if (cands && ncands) {
+    for (size_t i = 0; i + 8 <= (size_t)st.st_size; i++) {
+      const char *p = m + i;
+      if (p[0] != '3' || p[1] != '.')
+        continue;
+      /* token boundary: not preceded by a digit or dot, so we don't match the
+       * tail of a longer number. */
+      if (i > 0 && (isdigit((unsigned char)m[i - 1]) || m[i - 1] == '.'))
+        continue;
+      int a, b, c, consumed = 0;
+      if (sscanf(p, "%d.%d.%d%n", &a, &b, &c, &consumed) != 3 || a != 3)
+        continue;
+      /* must end at a non-version char (so "3.50.0" isn't read out of
+       * "3.50.000") and stay in SQLite's plausible range. */
+      char after = p[consumed];
+      if (isdigit((unsigned char)after) || after == '.')
+        continue;
+      if (b < 1 || b > 99 || c < 0 || c > 99)
+        continue;
+      add_candidate(cands, ncands, max_cands, a * 1000000 + b * 1000 + c);
+    }
+  }
+
   munmap(m, st.st_size);
   return found;
 }
@@ -205,6 +250,97 @@ static int lookup_source_id_version(const char *manifest, const char *src_id) {
   }
   fclose(f);
   return number;
+}
+
+/* Days since an epoch-ish origin for "YYYY-MM-DD", for date-distance comparison.
+ * Not a real calendar (treats every month as 31 days), but monotone and good
+ * enough to rank manifest dates by proximity to a snapshot date — we only need
+ * relative ordering, not exact day counts. */
+static long date_ordinal(const char *date19) {
+  int y, m, d;
+  if (sscanf(date19, "%4d-%2d-%2d", &y, &m, &d) != 3)
+    return -1;
+  return ((long)y * 12 + (m - 1)) * 31 + (d - 1);
+}
+
+/* Look up the release date of a given version number in the manifest. Copies
+ * "YYYY-MM-DD HH:MM:SS" into out (>=20 bytes). Returns 0 if found. */
+static int manifest_date_for_number(const char *manifest, int number, char *out) {
+  FILE *f = fopen(manifest, "r");
+  if (!f)
+    return -1;
+  int found = -1;
+  char line[256];
+  while (fgets(line, sizeof(line), f)) {
+    char *tab = strchr(line, '\t');
+    if (!tab)
+      continue;
+    if (atoi(tab + 1) != number)
+      continue;
+    *tab = '\0';
+    if (strlen(line) >= 19) {
+      memcpy(out, line, 19);
+      out[19] = '\0';
+      found = 0;
+    }
+    break;
+  }
+  fclose(f);
+  return found;
+}
+
+/* Fallback for a SOURCE_ID whose exact date isn't an official release: a
+ * vendored TRUNK/prerelease snapshot (e.g. fossil bundles a SQLite check-in
+ * dated 2025-04-30 that carries version 3.50.0, released a month LATER under a
+ * different source_id). The version a snapshot reports is the release it is
+ * heading toward, so a plain "nearest earlier release" picks the wrong one
+ * (3.49.x). Instead we trust the snapshot's OWN version string: scan rodata for
+ * "3.x.y" tokens (cands/ncands, gathered by scan_rodata) and accept the one that
+ *   (a) has a bundled BTF blob, and
+ *   (b) whose release date is closest to the snapshot's SOURCE_ID date, within
+ *       MAX_SNAPSHOT_SKEW_DAYS.
+ * (a)+(b) reject the stray "3.x.y" tokens a fat static binary carries from
+ * unrelated dependencies (they either have no blob, or their release sits years
+ * from the snapshot date). btf_dir is where sqlite-<num>.btf blobs live; pass
+ * NULL to skip the blob-existence check. Returns the chosen number or -1. */
+#define MAX_SNAPSHOT_SKEW_DAYS 200
+static int snapshot_version_from_candidates(const char *manifest,
+                                            const char *btf_dir,
+                                            const char *src_id,
+                                            const int *cands, int ncands) {
+  if (!manifest || !src_id || strlen(src_id) < 19 || ncands <= 0)
+    return -1;
+  long snap = date_ordinal(src_id);
+  if (snap < 0)
+    return -1;
+
+  int best = -1;
+  long best_dist = -1;
+  for (int i = 0; i < ncands; i++) {
+    int num = cands[i];
+    if (num <= 0)
+      continue;
+    if (btf_dir) {
+      char blob[512];
+      snprintf(blob, sizeof(blob), "%s/sqlite-%d.btf", btf_dir, num);
+      if (access(blob, R_OK) != 0)
+        continue;
+    }
+    char rel_date[20];
+    if (manifest_date_for_number(manifest, num, rel_date) != 0)
+      continue;
+    long rel = date_ordinal(rel_date);
+    if (rel < 0)
+      continue;
+    long dist = rel > snap ? rel - snap : snap - rel;
+    if (dist > MAX_SNAPSHOT_SKEW_DAYS)
+      continue;
+    if (best < 0 || dist < best_dist) {
+      best = num;
+      best_dist = dist;
+    }
+  }
+  return best;
 }
 
 const char *sqlite_flavor_name(enum sqlite_flavor f) {
@@ -405,8 +541,24 @@ int detect_sqlite_version(const char *path, const char *manifest,
   elf_end(elf);
   close(fd);
 
-  /* Tier 2: SOURCE_ID scan (always; fills source_id) */
-  scan_rodata(path, v);
+  /* Tier 2: SOURCE_ID scan (always; fills source_id and the version-string
+   * candidate pool used by the Tier-4 snapshot fallback). */
+  int cands[32];
+  int ncands = 0;
+  scan_rodata(path, v, cands, &ncands, (int)(sizeof(cands) / sizeof(cands[0])));
+
+  /* The BTF blobs live in the same directory as the manifest (gen_btf.sh writes
+   * sqlite-sources.tsv alongside sqlite-<num>.btf), so derive btf_dir from the
+   * manifest path for the snapshot fallback's blob-existence check. */
+  char btf_dir[PATH_MAX] = "";
+  if (manifest) {
+    snprintf(btf_dir, sizeof(btf_dir), "%s", manifest);
+    char *slash = strrchr(btf_dir, '/');
+    if (slash)
+      *slash = '\0';
+    else
+      btf_dir[0] = '\0';
+  }
 
   /* Tier 3: resolve the version number from the SOURCE_ID via the build
    * manifest, the reliable path for a stripped static binary with no version
@@ -418,6 +570,22 @@ int detect_sqlite_version(const char *path, const char *manifest,
       if (!v->triple[0])
         snprintf(v->triple, sizeof(v->triple), "%d.%d.%d", n / 1000000,
                  (n / 1000) % 1000, n % 1000);
+    } else {
+      /* Tier 4: the SOURCE_ID date is real but isn't an official release (a
+       * vendored trunk/prerelease snapshot, e.g. fossil ships pre-release
+       * 3.50.0). Trust the snapshot's own embedded version string, validated
+       * against the bundled blobs and the SOURCE_ID date. The chosen BTF is the
+       * exact reported version's blob, but flagged approximate because the
+       * snapshot may differ from that release's final layout. */
+      n = snapshot_version_from_candidates(manifest, btf_dir[0] ? btf_dir : NULL,
+                                           v->source_id, cands, ncands);
+      if (n >= 0) {
+        v->number = n;
+        v->approx_btf = 1;
+        if (!v->triple[0])
+          snprintf(v->triple, sizeof(v->triple), "%d.%d.%d", n / 1000000,
+                   (n / 1000) % 1000, n % 1000);
+      }
     }
   }
 

@@ -2,3 +2,4 @@ build/
 *.o
 *.skel.h
 vmlinux.h
+.btf-cache/
