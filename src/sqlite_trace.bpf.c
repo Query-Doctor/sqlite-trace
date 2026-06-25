@@ -43,6 +43,11 @@ struct sqlite3 {
  * relocated by name, so the omitted fields between them don't matter.
  * https://www.sqlite.org/draft/c3ref/value.html */
 struct sqlite3_value {
+	union {
+		double r;	/* MEM_Real value */
+		long long i;	/* MEM_Int value (i64) */
+	} u;
+	char *z;		/* string/blob payload pointer */
 	int n;			/* byte length of string/blob value, excludes '\0' */
 	unsigned short flags;	/* MEM_* type bits */
 } __attribute__((preserve_access_index));
@@ -80,39 +85,10 @@ struct Vdbe {
  * the loader didn't set it, in which case the bound-byte scan is skipped. */
 const volatile __u32 mem_stride = 0;
 
-/* Context for the bound-parameter scan callback. bpf_loop() invokes the callback
- * with (index, ctx); we carry the array base, the per-element stride, the trip
- * bound, and the running totals. base is a user pointer into the traced process;
- * each element's flags/n are read with CO-RE user reads at base + index*stride. */
-struct var_scan_ctx {
-	char *base;		/* aVar, as a byte pointer for stride arithmetic */
-	__u32 stride;		/* real sizeof(sqlite3_value) from the loader */
-	__u32 nvar;		/* number of slots to sum */
-	__u32 bound_bytes;	/* accumulated total */
-	__u32 scanned;		/* slots actually visited */
-};
-
-/* Sum one parameter slot's byte size. Returns 0 to continue, 1 to stop the loop.
- * bpf_loop verifies this body ONCE, so the trip count (nvar, up to thousands for
- * a batch insert) costs nothing in program size. */
-static __u64 var_scan_cb(__u32 i, void *vctx)
-{
-	struct var_scan_ctx *c = vctx;
-	if (i >= c->nvar)
-		return 1;	/* done */
-	struct sqlite3_value *m = (struct sqlite3_value *)(c->base + (__u64)i * c->stride);
-	unsigned short flags = BPF_CORE_READ_USER(m, flags);
-	int n = BPF_CORE_READ_USER(m, n);
-	__u32 sz = 0;
-	if (flags & (MEM_Str | MEM_Blob))
-		sz = n > 0 ? (__u32)n : 0;
-	else if (flags & (MEM_Int | MEM_Real))
-		sz = 8;
-	/* MEM_Null and anything else contribute 0 */
-	c->bound_bytes += sz;
-	c->scanned = i + 1;
-	return 0;
-}
+/* Set by the loader when --capture-values is passed: emit a bound_value record
+ * per parameter alongside the size accounting. Off by default because the values
+ * are application secrets (passwords, tokens, PII). */
+const volatile __u8 capture_values = 0;
 
 /* sqlite3_step return codes we care about (stable public ABI, never change).
  * https://www.sqlite.org/rescode.html */
@@ -158,6 +134,98 @@ struct {
 	__uint(max_entries, 256 * 1024);
 } rb SEC(".maps");
 
+/* Context for the bound-parameter scan callback. bpf_loop() invokes the callback
+ * with (index, ctx); we carry the array base, the per-element stride, the trip
+ * bound, and the running totals. base is a user pointer into the traced process;
+ * each element's flags/n are read with CO-RE user reads at base + index*stride. */
+struct var_scan_ctx {
+	char *base;		/* aVar, as a byte pointer for stride arithmetic */
+	__u32 stride;		/* real sizeof(sqlite3_value) from the loader */
+	__u32 nvar;		/* number of slots to sum */
+	__u32 bound_bytes;	/* accumulated total */
+	__u32 scanned;		/* slots actually visited */
+	__u64 stmt_ptr;		/* for correlating emitted bound_value records */
+	__u32 emitted;		/* bound_value records emitted (capped) */
+};
+
+/* Emit one captured parameter value into the ringbuf. Only called when
+ * capture_values is set. Truncates text/blob to MAX_VAL_BYTES; carries scalars
+ * exactly. Best-effort: a faulting payload read just yields len 0. */
+static __always_inline void emit_bound_value(struct var_scan_ctx *c, __u32 idx,
+					     struct sqlite3_value *m,
+					     unsigned short flags, int n)
+{
+	struct bound_value *bv = bpf_ringbuf_reserve(&rb, sizeof(*bv), 0);
+	if (!bv)
+		return;
+	bv->kind = REC_BOUND_VALUE;
+	bv->stmt_ptr = c->stmt_ptr;
+	bv->idx = idx;
+	bv->full_len = 0;
+	bv->len = 0;
+	bv->truncated = 0;
+	bv->scalar.i = 0;
+
+	if (flags & MEM_Null) {
+		bv->type = BOUND_NULL;
+	} else if (flags & (MEM_Int | MEM_Real)) {
+		/* The MemValue union is the FIRST member of Mem (offset 0), and both r
+		 * and i sit at offset 0 of the union, so the scalar is simply the first
+		 * 8 bytes of the element. Read them directly rather than via a CO-RE
+		 * field path (struct.u.r) — the nested anonymous-union relocation
+		 * "sqlite3_value.u.r" fails to resolve, and the offset is invariant (0)
+		 * so no per-version relocation is needed here anyway. */
+		__u64 raw = 0;
+		bpf_probe_read_user(&raw, sizeof(raw), m);
+		bv->scalar.i = (__s64)raw; /* same 8 bytes reinterpreted by the reader */
+		bv->type = (flags & MEM_Int) ? BOUND_INT : BOUND_REAL;
+	} else if (flags & (MEM_Str | MEM_Blob)) {
+		bv->type = (flags & MEM_Str) ? BOUND_TEXT : BOUND_BLOB;
+		__u32 full = n > 0 ? (__u32)n : 0;
+		bv->full_len = full;
+		__u32 take = full > MAX_VAL_BYTES ? MAX_VAL_BYTES : full;
+		bv->truncated = full > take;
+		const char *z = BPF_CORE_READ_USER(m, z);
+		if (z && take) {
+			/* clamp again right before the read so the verifier sees the
+			 * copy size bounded by the destination buffer. */
+			if (take > MAX_VAL_BYTES)
+				take = MAX_VAL_BYTES;
+			if (bpf_probe_read_user(bv->data, take, z) == 0)
+				bv->len = take;
+		}
+	} else {
+		bv->type = BOUND_UNKNOWN;
+	}
+	bpf_ringbuf_submit(bv, 0);
+	c->emitted++;
+}
+
+/* Sum one parameter slot's byte size. Returns 0 to continue, 1 to stop the loop.
+ * bpf_loop verifies this body ONCE, so the trip count (nvar, up to thousands for
+ * a batch insert) costs nothing in program size. */
+static __u64 var_scan_cb(__u32 i, void *vctx)
+{
+	struct var_scan_ctx *c = vctx;
+	if (i >= c->nvar)
+		return 1;	/* done */
+	struct sqlite3_value *m = (struct sqlite3_value *)(c->base + (__u64)i * c->stride);
+	unsigned short flags = BPF_CORE_READ_USER(m, flags);
+	int n = BPF_CORE_READ_USER(m, n);
+	__u32 sz = 0;
+	if (flags & (MEM_Str | MEM_Blob))
+		sz = n > 0 ? (__u32)n : 0;
+	else if (flags & (MEM_Int | MEM_Real))
+		sz = 8;
+	/* MEM_Null and anything else contribute 0 */
+	c->bound_bytes += sz;
+	c->scanned = i + 1;
+
+	if (capture_values && c->emitted < MAX_VALS_EMIT)
+		emit_bound_value(c, i, m, flags, n);
+	return 0;
+}
+
 /* User-stack storage. bpf_get_stackid() hashes the captured stack and stores its
  * frames here keyed by the returned id; userspace reads the frames back by id.
  * value_size is MAX_STACK_DEPTH * sizeof(__u64) — one return address per frame.
@@ -180,6 +248,10 @@ struct step_acc {
 	__u32 btreeMask;
 	__u64 engine_ns;	/* sum of (return - entry) over all steps: in-engine
 				 * time only, excluding application work between steps */
+	__u64 start_boot_ns;	/* bpf_ktime_get_boot_ns() at the first step: the wall-
+				 * clock instant the execution began. boot-based (not
+				 * the monotonic engine_ns clock) so userspace can map it
+				 * to CLOCK_REALTIME via the boot/real offset. */
 	__u64 zsql_ptr;		/* raw stmt->zSql, captured for "(null)" diagnosis */
 	__s32 read_ret;		/* bpf_probe_read_user_str return code */
 	__u32 sql_state;	/* enum sql_state */
@@ -434,6 +506,11 @@ int BPF_KPROBE(handle_step, struct Vdbe *stmt)
 			return 0;
 		acc->rows = 0;
 		acc->engine_ns = 0;
+		/* When this execution started, in the boot clock. bpf_ktime_get_boot_ns
+		 * counts wall-time across suspend (unlike bpf_ktime_get_ns), so adding it
+		 * to the host's boot->realtime offset yields a true CLOCK_REALTIME instant.
+		 * https://docs.ebpf.io/linux/helper-function/bpf_ktime_get_boot_ns/ */
+		acc->start_boot_ns = bpf_ktime_get_boot_ns();
 
 		/* Capture the application's user stack at the first step: this is the
 		 * call-site that issued the query. BPF_F_USER_STACK walks the user (not
@@ -500,6 +577,8 @@ int BPF_KPROBE(handle_step, struct Vdbe *stmt)
 				.nvar = trips,
 				.bound_bytes = 0,
 				.scanned = 0,
+				.stmt_ptr = key,
+				.emitted = 0,
 			};
 			bpf_loop(trips, var_scan_cb, &vc, 0);
 			acc->bound_bytes = vc.bound_bytes;
@@ -570,6 +649,7 @@ int BPF_KRETPROBE(handle_step_ret, int rc)
 	 * re-step of the same stmt starts a fresh count. */
 	struct sql_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
 	if (e) {
+		e->kind = REC_EVENT;
 		/* Application-context (pid/comm/uid/cgroup/ns), resolved from current
 		 * task context at flush; shared with the exec emit path. */
 		fill_app_context(e);
@@ -577,6 +657,7 @@ int BPF_KRETPROBE(handle_step_ret, int rc)
 		e->rc = rc;
 		e->btreeMask = acc->btreeMask;
 		e->ns = acc->engine_ns;
+		e->start_boot_ns = acc->start_boot_ns;
 		e->stmt_ptr = key;
 		e->zsql_ptr = acc->zsql_ptr;
 		e->read_ret = acc->read_ret;

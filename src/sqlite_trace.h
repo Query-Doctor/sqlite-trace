@@ -9,6 +9,53 @@
 
 #define MAX_SQL 4096
 
+/* Both record types share one ringbuf; the first field of each is a `kind`
+ * discriminator so the single userspace callback can demux. EVENT is the
+ * per-execution sql_event; BOUND_VALUE is one captured parameter. */
+enum rec_kind {
+	REC_EVENT = 0,
+	REC_BOUND_VALUE = 1,
+};
+
+/* Bound-value capture (opt-in, --capture-values). Each captured parameter is
+ * emitted as its OWN ringbuf record (struct bound_value) keyed by stmt_ptr, so
+ * the fixed-size sql_event is unaffected and a statement with thousands of
+ * parameters doesn't bloat one record. Text/blob payloads are truncated to
+ * MAX_VAL_BYTES per value; at most MAX_VALS_EMIT values are emitted per
+ * statement (a batch insert can bind thousands — we cap to keep ringbuf
+ * pressure bounded and flag the cap to userspace). Scalars (int/real) are
+ * carried exactly in the record's scalar field, not the byte buffer. */
+#define MAX_VAL_BYTES 64
+#define MAX_VALS_EMIT 256
+
+/* bound_value.type — how to interpret the record. Mirrors the MEM_* class of the
+ * slot, collapsed to the SQLite fundamental types. */
+enum bound_type {
+	BOUND_NULL = 0,
+	BOUND_INT = 1,	  /* scalar.i is the i64 value */
+	BOUND_REAL = 2,	  /* scalar.r is the double value */
+	BOUND_TEXT = 3,	  /* data[0..len) is UTF-8 text (truncated to MAX_VAL_BYTES) */
+	BOUND_BLOB = 4,	  /* data[0..len) is raw bytes (truncated) */
+	BOUND_UNKNOWN = 5, /* flags matched none of the above */
+};
+
+/* One captured bound parameter. Emitted only when value capture is enabled.
+ * Correlate to a sql_event by stmt_ptr; idx is the 0-based parameter position. */
+struct bound_value {
+	__u32 kind;	  /* REC_BOUND_VALUE */
+	__u64 stmt_ptr;	  /* same Vdbe pointer as sql_event.stmt_ptr */
+	__u32 idx;	  /* parameter index, 0-based */
+	__u32 type;	  /* enum bound_type */
+	__u32 full_len;	  /* true byte length of the value before truncation */
+	__u32 len;	  /* bytes actually present in data[] (<= MAX_VAL_BYTES) */
+	__u32 truncated;  /* 1 if full_len > len */
+	union {
+		__s64 i;  /* BOUND_INT */
+		double r; /* BOUND_REAL */
+	} scalar;
+	char data[MAX_VAL_BYTES]; /* TEXT/BLOB payload; unused for scalars/null */
+};
+
 /* Target database file path (db->aDb[0].pBt->pBt->pPager->zFilename). Bounded by
  * PATH_MAX in practice; an empty string means an in-memory or temp database. */
 #define MAX_DB_PATH 512
@@ -35,12 +82,17 @@ enum sql_state {
 };
 
 struct sql_event {
+	__u32 kind;	/* REC_EVENT */
 	__u32 pid;
 	__u32 tgid;
 	__u32 btreeMask;
 	__u32 rows;	/* SQLITE_ROW steps observed for this execution */
 	__s32 rc;	/* terminal sqlite3_step return code (SQLITE_DONE/error) */
 	__u64 ns;	/* wall time from first step entry to terminal return */
+	__u64 start_boot_ns;	/* bpf_ktime_get_boot_ns() at the first step: when this
+				 * execution began, in the boot clock. Userspace adds the
+				 * host's boot->CLOCK_REALTIME offset to get an absolute
+				 * wall-clock timestamp; 0 means unavailable. */
 	__u64 stmt_ptr;	/* the sqlite3_stmt (Vdbe) pointer, for diagnosis */
 	__u64 zsql_ptr;	/* raw stmt->zSql pointer value, for diagnosis */
 	__s32 read_ret;	/* bpf_probe_read_user_str return (bytes, or <0 errno) */

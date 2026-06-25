@@ -161,6 +161,22 @@ else
 	fi
 fi
 
+echo "=== test 9: --capture-values prints the real bound value ==="
+# The demo binds the integer 26 to the single '?'; with --capture-values the
+# tracer must print "[0] INT: 26" under a "values:" line for the statement.
+LD_LIBRARY_PATH="$B" SQLITE_DEMO_LOOP=1 "$B/sqlite_demo_3400000" "$B/test.db" >/dev/null 2>&1 &
+cv=$!
+sleep 0.4
+val=$(sudo SQLITE_TRACE_BTF_DIR="$SQLITE_TRACE_BTF_DIR" \
+	timeout 3 "$TRACE" --pid "$cv" --capture-values 2>/dev/null | grep -m1 -E "\[0\] INT:")
+kill "$cv" 2>/dev/null
+echo "  $val"
+if echo "$val" | grep -qE "\[0\] INT: 26"; then
+	ok "captured bound value [0] INT: 26"
+else
+	bad "expected '[0] INT: 26', got: '$val'"
+fi
+
 echo
 echo "=== summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
