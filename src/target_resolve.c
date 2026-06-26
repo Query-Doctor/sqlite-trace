@@ -1,9 +1,21 @@
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <gelf.h>
 #include "target_resolve.h"
+
+/* Case-insensitive substring search; <strings.h> has no strcasestr on every
+ * libc, so spell it out. Returns nonzero if `needle` occurs in `hay`. */
+static int icontains(const char *hay, const char *needle)
+{
+	size_t nl = strlen(needle);
+	for (; *hay; hay++)
+		if (strncasecmp(hay, needle, nl) == 0)
+			return 1;
+	return 0;
+}
 
 /* File carrying SQLite code for a PID: the mapped libsqlite3.so, or the
  * executable itself if statically linked. 0 on success. */
@@ -21,11 +33,12 @@ int resolve_sqlite_file(int pid, char *out, size_t out_sz)
 		char *slash = strchr(line, '/');
 		if (!slash)
 			continue;
-		/* match the "libsqlite3" basename stem so any soname variant
-		 * (.so.0, .so.0.8.6, fixtures like libsqlite3-3400000.so) hits */
+		/* match any basename CONTAINING "sqlite3" so soname variants
+		 * (.so.0, .so.0.8.6, fixtures like libsqlite3-3400000.so) and
+		 * prefixed sonames (libe_sqlite3.so from SQLitePCLRaw) all hit */
 		const char *base = strrchr(slash, '/');
 		base = base ? base + 1 : slash;
-		if (strncmp(base, "libsqlite3", 10) == 0) {
+		if (icontains(base, "sqlite3")) {
 			size_t n = strcspn(slash, "\n");
 			slash[n] = '\0';
 			strncpy(found, slash, sizeof(found) - 1);
