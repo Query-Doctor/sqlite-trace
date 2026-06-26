@@ -3,10 +3,8 @@
 #include <unistd.h>
 #include <sqlite3.h>
 
-/* Test fixture: repeatedly prepares+steps a SQL statement well over 256 bytes
- * (the old MAX_SQL cap) so the tracer's larger buffer can be exercised. The
- * query deterministically ends with "a=999 ORDER BY a" — the test asserts that
- * tail is present in the captured SQL, proving no truncation. */
+/* Test fixture: steps a SQL statement over 256 bytes (the old MAX_SQL cap),
+ * ending in "a=999 ORDER BY a" which the test asserts is captured untruncated. */
 int main(void)
 {
 	sqlite3 *db;

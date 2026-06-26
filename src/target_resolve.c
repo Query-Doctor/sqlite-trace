@@ -5,10 +5,8 @@
 #include <gelf.h>
 #include "target_resolve.h"
 
-/* Find the file carrying SQLite code for a running PID:
- *  - dynamic linking: the mapped libsqlite3.so path
- *  - static linking : no libsqlite3.so mapped, so the executable itself
- * Returns 0 and fills out[] on success. */
+/* File carrying SQLite code for a PID: the mapped libsqlite3.so, or the
+ * executable itself if statically linked. 0 on success. */
 int resolve_sqlite_file(int pid, char *out, size_t out_sz)
 {
 	char maps[64];
@@ -20,17 +18,14 @@ int resolve_sqlite_file(int pid, char *out, size_t out_sz)
 	char line[4096];
 	char found[4096] = "";
 	while (fgets(line, sizeof(line), f)) {
-		/* a mapped file path is the last field, starting with '/' */
 		char *slash = strchr(line, '/');
 		if (!slash)
 			continue;
-		/* Match the libsqlite3 shared object by basename. Real installs use
-		 * libsqlite3.so.0 / .so.0.8.6; match the "libsqlite3" stem so any
-		 * soname variant (and test fixtures like libsqlite3-3400000.so) hit. */
+		/* match the "libsqlite3" basename stem so any soname variant
+		 * (.so.0, .so.0.8.6, fixtures like libsqlite3-3400000.so) hits */
 		const char *base = strrchr(slash, '/');
 		base = base ? base + 1 : slash;
 		if (strncmp(base, "libsqlite3", 10) == 0) {
-			/* trim trailing newline */
 			size_t n = strcspn(slash, "\n");
 			slash[n] = '\0';
 			strncpy(found, slash, sizeof(found) - 1);
@@ -45,7 +40,7 @@ int resolve_sqlite_file(int pid, char *out, size_t out_sz)
 		return 0;
 	}
 
-	/* No libsqlite3.so mapped -> statically linked; use the executable. */
+	/* no libsqlite3.so mapped -> statically linked; use the executable */
 	char exe[64];
 	snprintf(exe, sizeof(exe), "/proc/%d/exe", pid);
 	ssize_t r = readlink(exe, out, out_sz - 1);
@@ -55,10 +50,9 @@ int resolve_sqlite_file(int pid, char *out, size_t out_sz)
 	return 0;
 }
 
-/* Resolve a soname (e.g. "libsqlite3.so.0") to an absolute path via the dynamic
- * linker's own cache, queried through `ldconfig -p`. Using ldconfig keeps us
- * faithful to what ld.so would load at runtime without reparsing the binary
- * ld.so.cache format ourselves. Returns 0 and fills out[] on the first match. */
+/* Resolve a soname to an absolute path via `ldconfig -p`, which mirrors what
+ * ld.so would load without us reparsing the ld.so.cache binary format. 0 on
+ * first match. */
 static int resolve_soname(const char *soname, char *out, size_t out_sz)
 {
 	FILE *p = popen("ldconfig -p 2>/dev/null", "r");
@@ -68,13 +62,13 @@ static int resolve_soname(const char *soname, char *out, size_t out_sz)
 	char line[4096];
 	int found = -1;
 	while (fgets(line, sizeof(line), p)) {
-		/* lines look like:  "\tlibsqlite3.so.0 (libc6,AArch64) => /lib/.../libsqlite3.so.0" */
+		/* line: "\tlibsqlite3.so.0 (libc6,AArch64) => /lib/.../libsqlite3.so.0" */
 		char *name = line;
 		while (*name == ' ' || *name == '\t')
 			name++;
 		if (strncmp(name, soname, strlen(soname)) != 0)
 			continue;
-		/* the name must be terminated by space (not a longer soname) */
+		/* must be terminated by space, not a longer soname */
 		char *after = name + strlen(soname);
 		if (*after != ' ' && *after != '\t')
 			continue;
@@ -93,13 +87,10 @@ static int resolve_soname(const char *soname, char *out, size_t out_sz)
 	return found;
 }
 
-/* If `path` is an ELF that imports SQLite from a shared object (it lists a
- * libsqlite3 soname in DT_NEEDED) rather than carrying the code itself, resolve
- * that soname to the actual libsqlite3.so path. This lets `--lib <program>`
- * accept a dynamically-linked consumer (e.g. newsboat) and follow it to the
- * library where sqlite3_step is actually defined. Returns 0 and fills out[] when
- * a libsqlite3 dependency is found and resolved; -1 when there is none (the
- * caller should keep using `path` as-is). */
+/* If `path` lists a libsqlite3 soname in DT_NEEDED (a dynamically-linked consumer
+ * like newsboat) rather than carrying the code, resolve that soname to the real
+ * libsqlite3.so where sqlite3_step is defined. 0 when found; -1 when there is no
+ * libsqlite3 dependency (caller keeps using `path`). */
 int resolve_dynamic_libsqlite(const char *path, char *out, size_t out_sz)
 {
 	if (elf_version(EV_CURRENT) == EV_NONE)

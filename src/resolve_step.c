@@ -7,9 +7,8 @@
 #include <unistd.h>
 #include <gelf.h>
 
-/* VDBE-interpreter error strings tied to sqlite3VdbeExec (or, when inlined,
- * sqlite3_step). Stable across versions; referenced from machine code in real
- * C SQLite. The function referencing the most of these is the interpreter. */
+/* VDBE-interpreter error strings; the function referencing the most of these is
+ * the interpreter (sqlite3VdbeExec, or sqlite3_step when inlined). */
 static const char *const VDBE_STRINGS[] = {
     "statement aborts at %d",
     "FOREIGN KEY constraint failed",
@@ -26,10 +25,9 @@ struct sec { unsigned long va; size_t off, size; };
 struct image {
     const unsigned char *m;
     size_t file_size;
-    int arch;                 /* EM_AARCH64 or EM_X86_64 */
+    int arch;
     struct sec text, rodata;
-    /* sorted call-target vaddrs (function entries): bl targets on AArch64,
-     * `call rel32` targets on x86_64. */
+    /* sorted, deduped call-target vaddrs = function entries */
     unsigned long *entries;
     size_t n_entries;
 };
@@ -40,26 +38,14 @@ static unsigned int rd32(const unsigned char *p) {
     return w;
 }
 
-/* qsort comparator + dedup for unsigned long. */
 static int ul_cmp(const void *a, const void *b) {
     unsigned long x = *(const unsigned long *)a, y = *(const unsigned long *)b;
     return (x > y) - (x < y);
 }
 
-/* ------------------------------------------------------------------------- *
- * Per-architecture instruction decoding.
- *
- * Each architecture supplies three primitives, all operating on one position in
- * .text (`code` is .text mapped, `i` the byte index, `n` its size, `text_va` the
- * vaddr of .text[0]); the generic passes below call them through the dispatch
- * wrappers (arch_*) at the end of this block. The primitives never touch ELF or
- * scoring state -- they only decode:
- *   call_target: direct-call target vaddr at i, or 0 if i is not a direct call.
- *   string_ref:  the vaddr a string-pointer materialization at i computes, or 0.
- *   step:        bytes to advance the call/ref scan after position i.
- * ------------------------------------------------------------------------- */
-
-/* --- AArch64 (fixed 4-byte instructions) --- */
+/* Per-arch decoders operate on one .text position: `code` is .text mapped, `i`
+ * the byte index, `n` its size, `text_va` the vaddr of .text[0]. The arch_*
+ * wrappers below dispatch on img->arch. */
 
 /* ADRP: page-relative immediate added to the PC's 4K page. */
 static long a64_adrp_page(unsigned long pc, unsigned int w) {
@@ -71,7 +57,6 @@ static long a64_adrp_page(unsigned long pc, unsigned int w) {
     return (long)(pc & ~0xfffUL) + (imm << 12);
 }
 
-/* BL target vaddr at i, or 0 if .text[i] is not a BL. */
 static unsigned long a64_call_target(const unsigned char *code, size_t i,
                                      size_t n, unsigned long text_va) {
     if (i + 4 > n)
@@ -85,9 +70,8 @@ static unsigned long a64_call_target(const unsigned char *code, size_t i,
     return (text_va + i) + imm * 4;
 }
 
-/* If .text[i] is an ADRP that starts an adrp+add / adrp+ldr string-pointer
- * materialization, return the vaddr it computes; else 0. Scans up to 5 trailing
- * instructions for the matching add/ldr into the same register. */
+/* adrp+add / adrp+ldr string-pointer materialization at i -> computed vaddr,
+ * else 0. Scans up to 5 trailing instructions for an add/ldr into the same reg. */
 static unsigned long a64_string_ref(const unsigned char *code, size_t i,
                                     size_t n, unsigned long text_va) {
     if (i + 8 > n)
@@ -109,9 +93,6 @@ static unsigned long a64_string_ref(const unsigned char *code, size_t i,
     return 0;
 }
 
-/* --- x86_64 (variable-length instructions, byte-wise scan) --- */
-
-/* CALL rel32 (E8) target vaddr at i, or 0 if .text[i] is not such a call. */
 static unsigned long x86_call_target(const unsigned char *code, size_t i,
                                      size_t n, unsigned long text_va) {
     if (i + 5 > n || code[i] != 0xe8) /* CALL rel32 */
@@ -121,12 +102,9 @@ static unsigned long x86_call_target(const unsigned char *code, size_t i,
     return (text_va + i + 5) + (long)rel;
 }
 
-/* If .text[i] is a `lea reg,[rip+disp32]` (REX.W 48, opcode 8d) or
- * `mov reg,[rip+disp32]` (REX.W 48, opcode 8b) with ModRM mod=00,rm=101, return
- * the vaddr it computes; else 0. The compiler materializes a .rodata string
- * pointer this way (objdump: `lea 0x..(%rip),%rsi # <vaddr>`), the x86_64
- * analogue of AArch64 adrp+add. disp32 is added to the address of the NEXT
- * instruction (rip past the whole 7-byte instruction). */
+/* `lea/mov reg,[rip+disp32]` string-pointer materialization at i -> computed
+ * vaddr, else 0 (x86_64 analogue of adrp+add). disp32 is relative to the address
+ * of the NEXT instruction (rip past the whole 7-byte instruction). */
 static unsigned long x86_string_ref(const unsigned char *code, size_t i,
                                     size_t n, unsigned long text_va) {
     if (i + 7 > n)
@@ -143,8 +121,6 @@ static unsigned long x86_string_ref(const unsigned char *code, size_t i,
     return (text_va + i + 7) + (long)disp;
 }
 
-/* --- dispatch over img->arch --- */
-
 static unsigned long arch_call_target(const struct image *img,
                                       const unsigned char *code, size_t i) {
     if (img->arch == EM_AARCH64)
@@ -159,7 +135,7 @@ static unsigned long arch_string_ref(const struct image *img,
     return x86_string_ref(code, i, img->text.size, img->text.va);
 }
 
-/* Scan stride: AArch64 instructions are 4-byte aligned; x86_64 is byte-wise. */
+/* Scan stride: AArch64 is 4-byte aligned; x86_64 is byte-wise. */
 static size_t arch_step(const struct image *img) {
     return img->arch == EM_AARCH64 ? 4 : 1;
 }
@@ -190,7 +166,6 @@ static int image_load(const char *path, struct image *img) {
         close(fd);
         return -1;
     }
-    /* AArch64 and x86_64 are supported; the decoders dispatch on img->arch. */
     GElf_Ehdr ehdr;
     if (gelf_getehdr(elf, &ehdr) == NULL ||
         (ehdr.e_machine != EM_AARCH64 && ehdr.e_machine != EM_X86_64)) {
@@ -235,9 +210,7 @@ static int image_load(const char *path, struct image *img) {
         return -1;
     }
 
-    /* Collect in-range direct-call targets within .text -> function entries.
-     * Each architecture's call_target decodes one site; an in-range target is
-     * some function's entry. */
+    /* In-range direct-call targets within .text are function entries. */
     const unsigned char *text = img->m + img->text.off;
     size_t n = img->text.size, step = arch_step(img);
     unsigned long lo = img->text.va, hi = img->text.va + n;
@@ -276,9 +249,9 @@ static void image_free(struct image *img) {
         munmap((void *)img->m, img->file_size);
 }
 
-/* Entry whose range contains va (largest entry <= va), via binary search. */
+/* Entry whose range contains va = largest entry <= va, via binary search. */
 static unsigned long func_of(const struct image *img, unsigned long va) {
-    size_t lo = 0, hi = img->n_entries; /* find last entries[k] <= va */
+    size_t lo = 0, hi = img->n_entries;
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
         if (img->entries[mid] <= va)
@@ -289,7 +262,6 @@ static unsigned long func_of(const struct image *img, unsigned long va) {
     return lo == 0 ? 0 : img->entries[lo - 1];
 }
 
-/* Offset of needle in .rodata, or (size_t)-1. */
 static size_t rodata_find(const struct image *img, const char *needle) {
     const unsigned char *ro = img->m + img->rodata.off;
     size_t n = img->rodata.size, nl = strlen(needle);
@@ -301,9 +273,8 @@ static size_t rodata_find(const struct image *img, const char *needle) {
     return (size_t)-1;
 }
 
-/* Bump the score of the function containing pc, coalescing repeated hits in one
- * function (caller passes *last_fn across a scan so distinct call sites in the
- * same function count once). */
+/* Bump the score of the function containing pc. Caller threads *last_fn across a
+ * scan so repeated hits in one function count once. */
 static void bump_fn_score(const struct image *img, unsigned long pc,
                           unsigned long *last_fn, unsigned long *score_keys,
                           int *score_vals, size_t *n_scores, size_t cap) {
@@ -321,14 +292,12 @@ static void bump_fn_score(const struct image *img, unsigned long pc,
     }
 }
 
-/* For every string-pointer materialization in .text computing target_va, bump
- * the score of the containing function. */
 static void score_string_xrefs(const struct image *img, unsigned long target_va,
                                unsigned long *score_keys, int *score_vals,
                                size_t *n_scores, size_t cap) {
     const unsigned char *text = img->m + img->text.off;
     size_t n = img->text.size, step = arch_step(img);
-    unsigned long last_fn = (unsigned long)-1; /* coalesce repeated hits in one fn */
+    unsigned long last_fn = (unsigned long)-1;
     for (size_t i = 0; i < n; i += step) {
         if (arch_string_ref(img, text, i) != target_va)
             continue;
@@ -337,9 +306,8 @@ static void score_string_xrefs(const struct image *img, unsigned long target_va,
     }
 }
 
-/* Append the deduped direct callers of `target` (file offsets) to out[],
- * starting at *count, excluding `target` itself and anything already in out[].
- * Returns the (possibly grown) count. */
+/* Append deduped direct callers of `target` (as file offsets) to out[],
+ * excluding `target` itself and existing entries. Returns the new count. */
 static int append_callers(const struct image *img, unsigned long target,
                           unsigned long delta, unsigned long *out, int count,
                           int max) {
@@ -361,8 +329,8 @@ static int append_callers(const struct image *img, unsigned long target,
     return count;
 }
 
-/* Find the function with the densest references to any of `strings[0..n_strings)`
- * in .rodata. Returns its vaddr, or 0 if none of the strings are referenced. */
+/* Vaddr of the function with the densest references to any of `strings` in
+ * .rodata, or 0 if none are referenced. */
 static unsigned long anchor_by_strings(const struct image *img,
                                        const char *const *strings,
                                        size_t n_strings) {
@@ -393,15 +361,15 @@ int resolve_step_offsets(const char *path, unsigned long out[RESOLVE_MAX_CANDIDA
     unsigned long anchor = anchor_by_strings(&img, VDBE_STRINGS, N_VDBE_STRINGS);
     if (anchor == 0) {
         image_free(&img);
-        return 0; /* no SQLite interpreter strings referenced from code */
+        return 0;
     }
 
     int count = 0;
     unsigned long delta = img.text.va - img.text.off; /* vaddr -> file offset */
     out[count++] = anchor - delta;
 
-    /* Add the anchor's direct callers: one is sqlite3_step when the interpreter
-     * is a separate function. */
+    /* One of the anchor's direct callers is sqlite3_step when the interpreter is
+     * a separate function. */
     count = append_callers(&img, anchor, delta, out, count, RESOLVE_MAX_CANDIDATES);
 
     image_free(&img);

@@ -7,9 +7,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 
-/* Fixed-capacity cache. Process lifetimes far exceed query rates, so a small
- * open-addressed table with linear probing and a generation-based eviction of
- * the oldest slot on overflow is plenty — we never need true LRU here. */
+/* Fixed-capacity open-addressed table with linear probing; on overflow the home
+ * slot is evicted. True LRU isn't needed since process lifetimes far exceed query rates. */
 #define CACHE_CAP 1024
 
 struct app_cache {
@@ -28,8 +27,7 @@ void app_cache_free(struct app_cache *c)
 	free(c);
 }
 
-/* Read at most cap-1 bytes of a /proc file into buf, NUL-terminate, return the
- * byte count (>=0) or -1. Used for the small text files under /proc. */
+/* Read up to cap-1 bytes into buf, NUL-terminate; byte count (>=0) or -1. */
 static ssize_t read_proc_file(const char *path, char *buf, size_t cap)
 {
 	int fd = open(path, O_RDONLY);
@@ -43,7 +41,6 @@ static ssize_t read_proc_file(const char *path, char *buf, size_t cap)
 	return n;
 }
 
-/* /proc/<pid>/exe is a symlink to the running binary; readlink it. */
 static void resolve_exe(__u32 tgid, char *out, size_t cap)
 {
 	char path[64];
@@ -54,7 +51,7 @@ static void resolve_exe(__u32 tgid, char *out, size_t cap)
 	out[n] = '\0';
 }
 
-/* /proc/<pid>/cmdline is NUL-separated argv. Join with spaces into out. */
+/* /proc/<pid>/cmdline is NUL-separated argv; join with spaces. */
 static void resolve_cmdline(__u32 tgid, char *out, size_t cap)
 {
 	char path[64];
@@ -69,8 +66,7 @@ static void resolve_cmdline(__u32 tgid, char *out, size_t cap)
 	for (ssize_t i = 0; i < n && o + 1 < cap; i++) {
 		char ch = raw[i];
 		if (ch == '\0') {
-			/* argv separator: a trailing NUL ends the list, an interior one
-			 * becomes a single space. Skip a run so we don't emit doubles. */
+			/* interior NUL -> single space; skip runs to avoid doubles */
 			if (i + 1 < n && raw[i + 1] != '\0' && o > 0)
 				out[o++] = ' ';
 			continue;
@@ -80,13 +76,9 @@ static void resolve_cmdline(__u32 tgid, char *out, size_t cap)
 	out[o] = '\0';
 }
 
-/* Extract a container id from a /proc/<pid>/cgroup line. Runtimes write the id
- * as the last path segment, e.g.
- *   .../docker-<64hex>.scope            (systemd cgroupfs docker)
- *   .../kubepods/.../<64hex>            (k8s)
- *   .../<64hex>                         (containerd cri)
- * We take the final path component, strip a known runtime prefix and a ".scope"
- * suffix, and accept it only if what remains looks like a >=12-char hex id.
+/* Extract a container id from a /proc/<pid>/cgroup line. Runtimes write it as the
+ * last path segment (e.g. .../docker-<64hex>.scope). Take the final component,
+ * strip a known runtime prefix and ".scope" suffix, accept only a >=12-char hex id.
  * https://man7.org/linux/man-pages/man7/cgroups.7.html */
 static int extract_container_id(const char *line, char *out, size_t cap)
 {
@@ -102,12 +94,10 @@ static int extract_container_id(const char *line, char *out, size_t cap)
 	memcpy(tmp, seg, n);
 	tmp[n] = '\0';
 
-	/* Drop a ".scope" suffix. */
 	char *dot = strstr(tmp, ".scope");
 	if (dot)
 		*dot = '\0';
 
-	/* Drop known "<runtime>-" prefixes that precede the hex id. */
 	static const char *prefixes[] = { "docker-", "crio-", "containerd-",
 					  "libpod-", "cri-containerd-" };
 	char *id = tmp;
@@ -119,7 +109,6 @@ static int extract_container_id(const char *line, char *out, size_t cap)
 		}
 	}
 
-	/* Accept only a plausible hex id of reasonable length. */
 	size_t idlen = strlen(id);
 	if (idlen < 12)
 		return 0;
@@ -145,7 +134,7 @@ static void resolve_container(__u32 tgid, char *out, size_t cap)
 	if (n <= 0)
 		return;
 
-	/* Scan every cgroup line; the first that yields a hex id wins. */
+	/* first line that yields a hex id wins */
 	char *save = NULL;
 	for (char *line = strtok_r(buf, "\n", &save); line;
 	     line = strtok_r(NULL, "\n", &save)) {
@@ -154,9 +143,8 @@ static void resolve_container(__u32 tgid, char *out, size_t cap)
 	}
 }
 
-/* Pull a service name from the process environment: OTEL_SERVICE_NAME is the
- * canonical OTel signal; HOSTNAME is the conventional pod/container name in k8s.
- * /proc/<pid>/environ is NUL-separated KEY=VALUE. Falls back to comm. */
+/* Service name from /proc/<pid>/environ (NUL-separated KEY=VALUE): prefer
+ * OTEL_SERVICE_NAME, then HOSTNAME (k8s pod name), else comm. */
 static void resolve_service(__u32 tgid, const char *comm, char *out, size_t cap)
 {
 	char path[64];
@@ -176,7 +164,7 @@ static void resolve_service(__u32 tgid, const char *comm, char *out, size_t cap)
 				size_t len = strnlen(kv, n - i);
 				if (strncmp(kv, "OTEL_SERVICE_NAME=", 18) == 0) {
 					snprintf(out, cap, "%s", kv + 18);
-					return; /* canonical signal: take it immediately */
+					return;
 				}
 				if (strncmp(kv, "HOSTNAME=", 9) == 0)
 					snprintf(found_host, sizeof(found_host), "%s", kv + 9);
@@ -206,7 +194,7 @@ const struct app_meta *app_cache_get(struct app_cache *c, __u32 tgid,
 				     const char *comm)
 {
 	__u32 start = tgid % CACHE_CAP;
-	__u32 free_slot = CACHE_CAP; /* first empty slot seen, for insertion */
+	__u32 free_slot = CACHE_CAP;
 
 	for (__u32 probe = 0; probe < CACHE_CAP; probe++) {
 		__u32 i = (start + probe) % CACHE_CAP;
@@ -219,9 +207,7 @@ const struct app_meta *app_cache_get(struct app_cache *c, __u32 tgid,
 		}
 	}
 
-	/* Table full with no match: evict the home slot. A churning PID space is
-	 * the only way to hit this and the cache is purely an optimization, so a
-	 * simple eviction is fine. */
+	/* table full with no match: evict the home slot */
 	if (free_slot == CACHE_CAP)
 		free_slot = start;
 

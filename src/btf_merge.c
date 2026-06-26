@@ -5,12 +5,10 @@
 #include <string.h>
 #include <unistd.h>
 
-/* Build a BTF that combines the running kernel's vmlinux BTF with a SQLite BTF
- * blob (so one CO-RE target BTF satisfies both pt_regs and Vdbe relocations)
- * and write it to a temp file. libbpf's btf_custom_path takes a path, so we
- * materialise the merged blob; the path is returned in out_path. The merge runs
- * against THIS machine's kernel BTF, which is why it must run on the target
- * host. Caller should unlink(out_path) when done. 0 on success. */
+/* Merge vmlinux BTF with a SQLite BTF blob (one CO-RE target satisfying both
+ * pt_regs and Vdbe relocations) into a temp file returned in out_path. Runs
+ * against THIS machine's kernel BTF, so it must run on the target host. Caller
+ * unlinks out_path when done. 0 on success. */
 int merge_btf_with_kernel(const char *sqlite_btf_path, char *out_path,
                           size_t out_path_sz) {
   struct btf *base = btf__load_vmlinux_btf();

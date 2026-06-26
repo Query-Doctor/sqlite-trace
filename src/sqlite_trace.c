@@ -27,10 +27,8 @@
 static volatile int exiting;
 static void sig_handler(int sig) { exiting = 1; }
 
-/* Nanoseconds to add to an event's start_boot_ns (CLOCK_BOOTTIME) to get a
- * CLOCK_REALTIME instant. Computed once at startup: realtime - boottime. The
- * kernel stamps events in the boot clock (monotonic, survives suspend); this
- * offset re-anchors them to wall time without a per-event syscall. */
+/* Added to an event's start_boot_ns (CLOCK_BOOTTIME) to get a CLOCK_REALTIME
+ * instant: realtime - boottime, computed once at startup. */
 static __s64 boot_realtime_off_ns;
 
 static void init_boot_realtime_offset(void)
@@ -46,9 +44,8 @@ static void init_boot_realtime_offset(void)
 	boot_realtime_off_ns = rt_ns - bt_ns;
 }
 
-/* Write the event's start time as an RFC 3339 UTC string with nanoseconds, e.g.
- * "2026-06-25T20:31:04.123456789Z", into buf. Returns 0 if no timestamp is
- * available (start_boot_ns == 0 or the offset couldn't be computed). */
+/* Write the event start time as an RFC 3339 UTC string with nanoseconds into
+ * buf. Returns 0 if no timestamp is available. */
 static int fmt_event_time(__u64 start_boot_ns, char *buf, size_t n)
 {
 	if (start_boot_ns == 0 || boot_realtime_off_ns == 0)
@@ -64,18 +61,12 @@ static int fmt_event_time(__u64 start_boot_ns, char *buf, size_t n)
 	return 1;
 }
 
-/* When set, every sql_event is written as one NDJSON object to this stream
- * (one line per record, no pretty-printing) instead of the human-readable
- * multi-line form. Set by --ndjson; "-" routes to stdout, anything else opens
- * the named file for append so a long-running trace can be tailed/rotated. */
+/* When set (--ndjson), each sql_event is written as one NDJSON object here
+ * instead of the human-readable form. */
 static FILE *ndjson_out;
 
-/* Emit a JSON string literal (with surrounding quotes) for s[0..n), escaping per
- * RFC 8259: control bytes and the two mandatory escapes (\" and \\). Non-ASCII
- * bytes (UTF-8 continuation, or raw blob bytes) are passed through as-is for
- * text but emitted as \u00XX when they're control characters, so the output is
- * always valid JSON regardless of the payload. n is an explicit length because
- * captured TEXT/BLOB data is not NUL-terminated. */
+/* Emit a quoted JSON string literal for s[0..n), escaping per RFC 8259. n is an
+ * explicit length because captured TEXT/BLOB data is not NUL-terminated. */
 static void json_str(FILE *f, const char *s, size_t n)
 {
 	fputc('"', f);
@@ -99,14 +90,11 @@ static void json_str(FILE *f, const char *s, size_t n)
 	fputc('"', f);
 }
 
-/* Convenience for a NUL-terminated C string field. */
 static void json_cstr(FILE *f, const char *s)
 {
 	json_str(f, s, strlen(s));
 }
 
-/* Decode the terminal sqlite3_step return code for display. SQLITE_DONE is the
- * normal end-of-result; anything else is an error/misuse code. */
 static const char *rc_name(int rc)
 {
 	switch (rc) {
@@ -123,7 +111,6 @@ static const char *rc_name(int rc)
 	}
 }
 
-/* Format a nanosecond duration into a fixed-width human string (us/ms/s). */
 static void fmt_dur(__u64 ns, char *buf, size_t n)
 {
 	if (ns < 1000ULL)
@@ -147,24 +134,17 @@ static const char *sql_state_name(__u32 s)
 	}
 }
 
-/* Everything the ring-buffer callback needs beyond the event itself: the
- * stackmap fd to resolve a stack_id into frames, and the per-PID metadata cache
- * for exe/cmdline/container/service. */
 struct handler_ctx {
 	int stackmap_fd;
 	struct app_cache *apps;
-	/* Pending captured bound values. They arrive (at the statement's first step)
-	 * before the sql_event that flushes at statement end, so buffer them and
-	 * print them grouped under their statement when the event with the matching
-	 * stmt_ptr is handled. Bounded by MAX_VALS_EMIT (the kernel-side per-statement
-	 * emit cap); overflow is dropped and noted. */
+	/* Bound values arrive (at the statement's first step) before the sql_event
+	 * that flushes at statement end, so buffer them and print them grouped under
+	 * their statement when the matching stmt_ptr event is handled. */
 	struct bound_value pending[MAX_VALS_EMIT];
 	int npending;
-	__u64 pending_stmt;	/* stmt_ptr the buffered values belong to */
+	__u64 pending_stmt;
 };
 
-/* Print the application-context line for one event: the resolved per-process
- * metadata plus the per-event identity scalars from the kernel. */
 static void print_app_context(struct handler_ctx *hc, const struct sql_event *e)
 {
 	const struct app_meta *m = app_cache_get(hc->apps, e->tgid, e->comm);
@@ -180,9 +160,8 @@ static void print_app_context(struct handler_ctx *hc, const struct sql_event *e)
 	printf("\n");
 }
 
-/* Resolve and print the captured user stack as raw addresses (unsymbolized).
- * stack_id < 0 means the kernel couldn't capture a stack (e.g. unwind fault).
- * Frames are stored MAX_STACK_DEPTH deep; trailing zero entries are padding. */
+/* Print the captured user stack as raw addresses. stack_id < 0 means the kernel
+ * couldn't capture a stack; trailing zero frames are padding. */
 static void print_stack(struct handler_ctx *hc, const struct sql_event *e)
 {
 	if (e->stack_id < 0) {
@@ -201,8 +180,6 @@ static void print_stack(struct handler_ctx *hc, const struct sql_event *e)
 	printf("\n");
 }
 
-/* Print one captured bound value as "    [idx] TYPE: value". Text is shown
- * quoted with non-printable bytes escaped; blobs as hex; truncation marked. */
 static void print_bound_value(const struct bound_value *bv)
 {
 	switch (bv->type) {
@@ -240,7 +217,6 @@ static void print_bound_value(const struct bound_value *bv)
 	}
 }
 
-/* Print and clear all buffered bound values for the just-printed statement. */
 static void flush_bound_values(struct handler_ctx *hc, __u64 stmt_ptr)
 {
 	if (hc->npending == 0 || hc->pending_stmt != stmt_ptr)
@@ -264,10 +240,8 @@ static const char *bound_type_name(__u32 t)
 	}
 }
 
-/* Append one bound value as a JSON object to the open NDJSON line. Scalars carry
- * a "value" of the native JSON type; text carries the (possibly truncated) UTF-8
- * in "value"; blobs carry lowercase hex in "hex" since raw bytes aren't valid in
- * a JSON string. full_len/truncated preserve the pre-truncation size. */
+/* Blobs carry lowercase hex in "hex" since raw bytes aren't valid in a JSON
+ * string; everything else uses "value". */
 static void emit_bound_value_json(FILE *f, const struct bound_value *bv)
 {
 	fprintf(f, "{\"idx\":%u,\"type\":", bv->idx);
@@ -296,10 +270,8 @@ static void emit_bound_value_json(FILE *f, const struct bound_value *bv)
 		bv->full_len, bv->truncated ? "true" : "false");
 }
 
-/* Resolve the app metadata and write the whole event — identity, timing, sizes,
- * app context, and any buffered bound values — as a single NDJSON object. This
- * is the machine-readable mirror of handle_event's stdout block; both consume
- * the same buffered bound values for the statement. */
+/* Write the whole event as a single NDJSON object: the machine-readable mirror
+ * of handle_event's stdout block. */
 static void emit_event_json(struct handler_ctx *hc, const struct sql_event *e)
 {
 	FILE *f = ndjson_out;
@@ -320,10 +292,8 @@ static void emit_event_json(struct handler_ctx *hc, const struct sql_event *e)
 	fprintf(f, ",\"rows\":%u,\"rc\":%d,\"rc_name\":", e->rows, e->rc);
 	json_cstr(f, rc_name(e->rc));
 
-	/* When the execution started. "ts" is wall-clock RFC 3339 (UTC) derived from
-	 * the kernel's boot-clock stamp; "start_boot_ns" is the raw CLOCK_BOOTTIME
-	 * value so consumers can recompute or correlate without the conversion. ts is
-	 * omitted if the offset/stamp was unavailable. */
+	/* "ts" is wall-clock RFC 3339 (omitted if unavailable); "start_boot_ns" is
+	 * the raw CLOCK_BOOTTIME stamp consumers can recompute from. */
 	char tsbuf[64];
 	if (fmt_event_time(e->start_boot_ns, tsbuf, sizeof(tsbuf))) {
 		fputs(",\"ts\":", f);
@@ -335,8 +305,8 @@ static void emit_event_json(struct handler_ctx *hc, const struct sql_event *e)
 		(unsigned long long)e->stmt_ptr, (unsigned long long)e->zsql_ptr,
 		e->read_ret, e->btreeMask);
 
-	/* Input sizing; truncated=true means bound_bytes/total are lower bounds
-	 * because the parameter scan hit the kernel cap (nvar_scanned < nvar). */
+	/* truncated=true means bound_bytes/total are lower bounds: the parameter
+	 * scan hit the kernel cap (nvar_scanned < nvar). */
 	fprintf(f, ",\"in\":{\"sql_bytes\":%u,\"bound_bytes\":%u,\"total_bytes\":%u,"
 		"\"nvar\":%u,\"nvar_scanned\":%u,\"truncated\":%s}",
 		e->sql_bytes, e->bound_bytes, e->sql_bytes + e->bound_bytes,
@@ -362,9 +332,8 @@ static void emit_event_json(struct handler_ctx *hc, const struct sql_event *e)
 
 	fprintf(f, ",\"stack_id\":%d", e->stack_id);
 
-	/* Bound values, only when they belong to this statement (same buffering
-	 * contract as flush_bound_values). Emitted whether or not capture was on:
-	 * if off, npending is 0 and this is an empty array. */
+	/* Bound values, only when they belong to this statement; empty array when
+	 * capture was off. */
 	if (hc->npending > 0 && hc->pending_stmt == e->stmt_ptr) {
 		fputs(",\"values\":[", f);
 		for (int i = 0; i < hc->npending; i++) {
@@ -386,8 +355,8 @@ static int handle_event(void *ctx, void *data, size_t len)
 	struct handler_ctx *hc = ctx;
 
 	/* Demux the two record types sharing the ringbuf. A bound_value is buffered
-	 * (it arrives before its statement's event) and printed when the event does.
-	 * A new statement's first value supersedes any stale buffer. */
+	 * until its statement's event arrives; a new statement's first value
+	 * supersedes any stale buffer. */
 	const __u32 *kindp = data;
 	if (len >= sizeof(__u32) && *kindp == REC_BOUND_VALUE) {
 		const struct bound_value *bv = data;
@@ -402,9 +371,6 @@ static int handle_event(void *ctx, void *data, size_t len)
 
 	const struct sql_event *e = data;
 
-	/* NDJSON mode is the machine-readable path: one object per event, then the
-	 * buffered bound values are consumed (same as flush_bound_values does for
-	 * the stdout path) so the next statement starts clean. */
 	if (ndjson_out) {
 		emit_event_json(hc, e);
 		if (hc->pending_stmt == e->stmt_ptr) {
@@ -417,20 +383,15 @@ static int handle_event(void *ctx, void *data, size_t len)
 	char dur[16];
 	fmt_dur(e->ns, dur, sizeof(dur));
 
-	/* Target database file, or a marker when SQLite reports no path (in-memory
-	 * or temp database). */
 	const char *db = e->db_path[0] ? e->db_path : "(memory/temp)";
 
-	/* Wall-clock start of the execution, prefixed to the metadata line so the
-	 * "when" is visible next to the "how long" (t=). Empty if unavailable. */
 	char tsbuf[64], when[72] = "";
 	if (fmt_event_time(e->start_boot_ns, tsbuf, sizeof(tsbuf)))
 		snprintf(when, sizeof(when), "%s ", tsbuf);
 
 	if (e->sql[0]) {
-		/* SQL on its own line first so it's easy to scan; the metadata follows
-		 * indented as a secondary detail line. Text recovered from the prepare
-		 * hook (stmt->zSql was NULL) is marked so its provenance is visible. */
+		/* Text recovered from the prepare hook (stmt->zSql was NULL) is marked
+		 * so its provenance is visible. */
 		const char *src = e->sql_state == SQLSTATE_FROM_PREPARE
 				? "  [from prepare]" : "";
 		printf("\n%s%s\n", e->sql, src);
@@ -438,9 +399,8 @@ static int handle_event(void *ctx, void *data, size_t len)
 		       when, e->comm, e->pid, db, e->rows, e->rc, rc_name(e->rc), dur,
 		       (unsigned long long)e->stmt_ptr, e->btreeMask);
 	} else {
-		/* No SQL text: show why, plus the raw pointers and read return so an
-		 * empty line can be told apart (zSql truly NULL vs. read fault vs.
-		 * non-NULL pointer to an empty string). */
+		/* No SQL text: show why and the raw pointers so an empty line can be told
+		 * apart (zSql NULL vs. read fault vs. pointer to an empty string). */
 		printf("\n(no-sql: %s zsql=0x%llx read_ret=%d)\n",
 		       sql_state_name(e->sql_state),
 		       (unsigned long long)e->zsql_ptr, e->read_ret);
@@ -449,11 +409,8 @@ static int handle_event(void *ctx, void *data, size_t len)
 		       (unsigned long long)e->stmt_ptr, e->btreeMask);
 	}
 
-	/* Input size: SQL text bytes + total bound-parameter bytes. nvar_scanned <
-	 * nvar means the statement had more parameters than the kernel scan cap, so
-	 * only the first nvar_scanned were summed: bound_bytes AND the total derived
-	 * from it are lower bounds. The trailing '+' marks both as undercounts so a
-	 * partial sum is never read as the exact input size. */
+	/* A trailing '+' marks bound/total as undercounts: nvar_scanned < nvar means
+	 * the scan hit the kernel cap and only summed the first nvar_scanned params. */
 	const char *trunc = (e->nvar_scanned < e->nvar) ? "+" : "";
 	printf("    in: sql=%uB bound=%uB%s total=%uB%s (vars=%u scanned=%u)\n",
 	       e->sql_bytes, e->bound_bytes, trunc,
@@ -467,20 +424,16 @@ static int handle_event(void *ctx, void *data, size_t len)
 	return 0;
 }
 
-/* Read the real byte size of struct Mem (== sqlite3_value) from the version-
- * matched SQLite BTF. The BPF program steps stmt->aVar[] by this stride because
- * its truncated CO-RE Mem view has the wrong sizeof. Returns 0 on any failure,
- * which makes the BPF side skip the bound-byte scan rather than misread memory.
- * https://docs.kernel.org/bpf/btf.html */
+/* Real sizeof(struct Mem == sqlite3_value) from the version-matched SQLite BTF.
+ * The BPF program strides stmt->aVar[] by this because its truncated CO-RE view
+ * has the wrong sizeof. Returns 0 on failure, disabling the bound-byte scan. */
 static __u32 mem_size_from_btf(const char *sqlite_btf_path)
 {
 	struct btf *btf = btf__parse(sqlite_btf_path, NULL);
 	if (!btf)
 		return 0;
 	__u32 sz = 0;
-	/* The struct is tagged sqlite3_value; Mem is a typedef of it
-	 * (typedef struct sqlite3_value Mem). Look up the struct tag directly;
-	 * btf__resolve_size also follows the typedef if only "Mem" is found. */
+	/* The struct is tagged sqlite3_value; Mem is a typedef of it. */
 	__s32 id = btf__find_by_name_kind(btf, "sqlite3_value", BTF_KIND_STRUCT);
 	if (id < 0)
 		id = btf__find_by_name_kind(btf, "Mem", BTF_KIND_TYPEDEF);
@@ -524,8 +477,6 @@ int main(int argc, char **argv)
 	int capture_values = 0;
 	const char *ndjson_arg = NULL;
 
-	/* Anchor the kernel boot clock to wall time once; every event's start time
-	 * is derived from this offset. */
 	init_boot_realtime_offset();
 	const char *btf_dir = getenv("SQLITE_TRACE_BTF_DIR");
 	if (!btf_dir)
@@ -553,10 +504,8 @@ int main(int argc, char **argv)
 		}
 	}
 
-	/* Open the NDJSON sink before any BPF setup so a bad path fails fast. "-"
-	 * routes to stdout (the trace banner still goes to stderr); a filename is
-	 * opened for append so re-running a trace or rotating the file doesn't
-	 * clobber prior records. */
+	/* Open the NDJSON sink before any BPF setup so a bad path fails fast. "-" is
+	 * stdout; a filename is opened for append. */
 	if (ndjson_arg) {
 		if (strcmp(ndjson_arg, "-") == 0) {
 			ndjson_out = stdout;
@@ -585,17 +534,13 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* 2. Detect the SQLite version and linkage flavor of that file. The version
-	 * number for a stripped static binary is resolved from its SOURCE_ID via the
-	 * manifest that ships beside the BTF blobs. */
+	/* 2. Detect the SQLite version and linkage flavor. For a stripped static
+	 * binary the version is resolved from its SOURCE_ID via this manifest. */
 	char manifest[PATH_MAX];
 	snprintf(manifest, sizeof(manifest), "%s/sqlite-sources.tsv", btf_dir);
 
-	/* Fail loudly on a bad btf dir. Without it the SOURCE_ID->version manifest is
-	 * unreadable, so detection silently loses its fallback and a stripped/snapshot
-	 * binary mis-reports as "version not in build DB" — blaming the target for a
-	 * wrong --btf-dir. Check the directory and manifest up front so the real
-	 * cause (path typo, $HOME assumption, BTF not generated) is named directly. */
+	/* Check the btf dir and manifest up front: without them detection loses its
+	 * SOURCE_ID->version fallback and mis-blames the target for a wrong --btf-dir. */
 	if (access(btf_dir, R_OK | X_OK) != 0) {
 		fprintf(stderr,
 			"BTF directory not accessible: %s\n"
@@ -613,13 +558,10 @@ int main(int argc, char **argv)
 	struct sqlite_version ver;
 	int detected = detect_sqlite_version(target_path, manifest, &ver);
 
-	/* A program that dynamically links SQLite (e.g. newsboat) carries no SQLite
-	 * code itself: it imports sqlite3_step/sqlite3_version as UND, so detection
-	 * either finds nothing (returns != 0) or classifies it as FLAVOR_NONE with no
-	 * hookable C symbol. In that case follow its libsqlite3 DT_NEEDED to the
-	 * shared object where the real symbol lives and re-detect against that. Only
-	 * retarget when a libsqlite3 dependency actually exists, so genuine non-C
-	 * cases (modernc) and "no SQLite at all" still fall through to their errors. */
+	/* A program that dynamically links SQLite (e.g. newsboat) imports the symbols
+	 * as UND, so detection finds no hookable C symbol. Follow its libsqlite3
+	 * DT_NEEDED to the real shared object and re-detect there. Only retarget when
+	 * a libsqlite3 dependency exists, so modernc / "no SQLite" still error out. */
 	if (detected != 0 || ver.flavor != SQLITE_FLAVOR_C) {
 		char resolved[PATH_MAX];
 		struct sqlite_version rver;
@@ -641,10 +583,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* Refuse the pure-Go transpilation explicitly: it has SQLite's source
-	 * strings (so detection succeeds) but no C sqlite3_step function to attach a
-	 * uprobe to, a Go calling convention, and a Go-side Vdbe layout. Reporting
-	 * it beats attaching to a wrong offset and emitting garbage. */
+	/* The pure-Go transpilation has SQLite's source strings (detection succeeds)
+	 * but no C sqlite3_step to attach a uprobe to. Refuse rather than emit garbage. */
 	if (ver.flavor == SQLITE_FLAVOR_MODERNC) {
 		fprintf(stderr,
 			"%s uses modernc.org/sqlite (pure-Go SQLite). There is no C\n"
@@ -661,11 +601,9 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* An approximate match: the binary embeds a real SOURCE_ID, but its date is
-	 * a trunk/prerelease snapshot (e.g. fossil) with no exact release in the
-	 * build DB, so detection fell back to the nearest release at or before that
-	 * date. The selected BTF is layout-close but not guaranteed identical; warn
-	 * so a silent CO-RE mis-relocation (wrong field offset) is at least visible. */
+	/* Approximate match: a prerelease/snapshot SOURCE_ID with no exact release in
+	 * the build DB fell back to the nearest release. The BTF is layout-close but
+	 * not guaranteed identical; warn so a silent CO-RE mis-relocation is visible. */
 	if (ver.approx_btf)
 		fprintf(stderr,
 			"warning: %s embeds a non-release SQLite snapshot (source_id %s);\n"
@@ -715,10 +653,8 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	/* Supply the real sizeof(Mem) so the BPF program can stride stmt->aVar[].
-	 * Must be set after open (rodata exists) and before load (rodata is frozen
-	 * into a read-only map at load). 0 => bound-byte scan disabled, sql_bytes
-	 * still reported. */
+	/* Real sizeof(Mem) for striding stmt->aVar[]. Must be set after open and
+	 * before load (rodata is frozen into a read-only map at load). */
 	skel->rodata->mem_stride = mem_size_from_btf(sqlite_btf);
 	if (skel->rodata->mem_stride == 0)
 		fprintf(stderr, "warning: could not read sizeof(Mem) from %s; "
@@ -736,15 +672,9 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	/* Two ways to locate sqlite3_step in the target:
-	 *  - by symbol name (func_name): works for a dynamic libsqlite3.so and any
-	 *    build that exports the symbol; libbpf resolves the offset from .dynsym
-	 *    / .symtab.
-	 *  - by file offset (func_offset): required for stripped, statically-linked
-	 *    embedders (fossil, language runtimes) where no sqlite3_step symbol
-	 *    exists. The offset comes from the build DB keyed on SOURCE_ID.
-	 * When the build DB supplied a step_offset, attach by offset with no
-	 * func_name; otherwise fall back to name resolution. */
+	/* Locate sqlite3_step by symbol name, or by file offset for stripped static
+	 * embedders (fossil, language runtimes) where no symbol exists. A step_offset
+	 * from the build DB means attach by offset with no func_name. */
 	const char *step_name = ver.step_offset ? NULL : "sqlite3_step";
 	unsigned long step_off = ver.step_offset;	/* 0 => libbpf uses func_name */
 
@@ -752,9 +682,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "no sqlite3_step symbol; attaching by offset 0x%lx\n",
 			ver.step_offset);
 
-	/* LINK attach mode registers a true inode-wide uprobe so it fires for
-	 * processes that start AFTER attach, not just ones already running. The
-	 * default (PERF) mode only covers already-mapped processes for pid == -1. */
+	/* LINK attach mode registers an inode-wide uprobe that also fires for
+	 * processes started AFTER attach; the default PERF mode does not. */
 	LIBBPF_OPTS(bpf_uprobe_opts, uopts,
 		    .func_name = step_name,
 		    .retprobe = false,
@@ -769,8 +698,8 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	/* Return probe on the same function: captures the sqlite3_step return code
-	 * so the BPF side can count rows and flush one event per execution. */
+	/* Return probe on the same function: captures the step return code to count
+	 * rows and flush one event per execution. */
 	LIBBPF_OPTS(bpf_uprobe_opts, ret_uopts,
 		    .func_name = step_name,
 		    .retprobe = true,
@@ -786,15 +715,10 @@ int main(int argc, char **argv)
 	}
 
 	/* Optional prepare hook: captures SQL text at prepare time, keyed by the
-	 * returned stmt pointer, so step events whose stmt->zSql is NULL (statements
-	 * prepared without SAVESQL, FTS5/trigger sub-statements) can still report
-	 * their SQL. Both public entry points are hooked — v3 is what modern callers
-	 * (incl. the sqlite3 CLI) use, and without it their statements (e.g. CREATE
-	 * TABLE) are never captured. They share one return probe via the inflight map.
-	 * Attaches by symbol name only — a stripped static embedder (fossil, cgo
-	 * authelia) exports no prepare symbol, so this is a dynamic-build feature.
-	 * Best-effort: the return probe is required, the two entry probes are not (a
-	 * build may export only one), and on total failure we log and continue. */
+	 * returned stmt pointer, so step events whose stmt->zSql is NULL can still
+	 * report their SQL. Both v2 and v3 entry points are hooked (modern callers,
+	 * incl. the CLI, use v3). By symbol name only, so stripped static embedders
+	 * have no prepare symbol; best-effort, failures are logged and skipped. */
 	LIBBPF_OPTS(bpf_uprobe_opts, prep_uopts,
 		    .func_name = "sqlite3_prepare_v2",
 		    .retprobe = false,
@@ -809,9 +733,8 @@ int main(int argc, char **argv)
 	prep_v3_link = bpf_program__attach_uprobe_opts(
 		skel->progs.handle_prepare_v3, pid, target_path, 0, &prep_v3_uopts);
 
-	/* One return probe per entry point; uretprobes are placed per function, so v2
-	 * and v3 each need their own. Attach the return probe at whichever entry
-	 * points resolved. */
+	/* uretprobes are per-function, so v2 and v3 each need their own return probe,
+	 * attached only where the entry point resolved. */
 	LIBBPF_OPTS(bpf_uprobe_opts, prep_ret_uopts,
 		    .func_name = "sqlite3_prepare_v2",
 		    .retprobe = true,
@@ -836,8 +759,6 @@ int main(int argc, char **argv)
 			"with a NULL zSql won't be recovered (stripped static build).\n");
 	}
 
-	/* Context passed to every ring-buffer callback: the stackmap fd (to turn a
-	 * captured stack_id into frames) and the per-PID metadata cache. */
 	hc.stackmap_fd = bpf_map__fd(skel->maps.stackmap);
 	hc.apps = app_cache_new();
 	if (!hc.apps) {

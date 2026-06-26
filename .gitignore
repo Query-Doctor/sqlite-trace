@@ -3,3 +3,6 @@ build/
 *.skel.h
 vmlinux.h
 .btf-cache/
+*.png
+*.ndjson
+sqlite

@@ -4,11 +4,8 @@
 #include <string.h>
 #include <bpf/btf.h>
 
-/* Merge the running kernel's vmlinux BTF with a SQLite BTF blob into one
- * self-contained BTF file, so it can be passed to libbpf as a single
- * btf_custom_path that satisfies BOTH pt_regs (kernel) and Vdbe (sqlite)
- * CO-RE relocations.
- *
+/* Merge vmlinux BTF with a SQLite BTF blob into one btf_custom_path that
+ * satisfies both pt_regs (kernel) and Vdbe (sqlite) CO-RE relocations.
  * usage: merge_btf <sqlite.btf> <out.btf> */
 int main(int argc, char **argv)
 {
@@ -40,8 +37,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* Dedup so the merged blob doesn't carry two copies of common types
-	 * (char, etc.) that exist in both inputs. */
+	/* dedup common types (char, etc.) present in both inputs */
 	struct btf_dedup_opts dopts = { .sz = sizeof(dopts) };
 	int err = btf__dedup(base, &dopts);
 	if (err) {
