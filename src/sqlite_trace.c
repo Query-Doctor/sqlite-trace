@@ -18,11 +18,51 @@
 #include "btf_merge.h"
 #include "app_context.h"
 
-/* Default location of the bundled per-version SQLite BTF blobs, relative to the
- * binary; overridable with --btf-dir or $SQLITE_TRACE_BTF_DIR. */
+/* Last-resort install location of the bundled per-version SQLite BTF blobs, used
+ * only when --btf-dir, $SQLITE_TRACE_BTF_DIR, and the .btf-cache next to the
+ * binary (see btf_dir_next_to_exe) all come up empty. */
 #ifndef DEFAULT_BTF_DIR
 #define DEFAULT_BTF_DIR "/usr/share/sqlite-trace/btf"
 #endif
+
+/* The committed BTF blobs + sqlite-sources.tsv live in the repo's .btf-cache
+ * (the canonical store; build/btf is just a symlink into it). The loader builds
+ * to <repo>/build/sqlite_trace, so a freshly-cloned, freshly-built tree can find
+ * the blobs with no --btf-dir / env var. Probe these paths relative to the dir
+ * of /proc/self/exe, in order, and return the first whose manifest is readable:
+ *   ../.btf-cache  — canonical store, one level up from build/   (clone-and-run)
+ *   ./btf          — build/btf symlink, or an installed sibling layout
+ * Returns a pointer into the static buffer, or NULL when none match. */
+static const char *btf_dir_next_to_exe(void) {
+	static char dir[PATH_MAX];
+	ssize_t n = readlink("/proc/self/exe", dir, sizeof(dir) - 1);
+	if (n <= 0 || (size_t)n >= sizeof(dir) - 1)
+		return NULL;
+	dir[n] = '\0';
+
+	char *slash = strrchr(dir, '/');
+	if (!slash)
+		return NULL;
+	*slash = '\0'; /* dir is now the executable's directory. */
+
+	static const char *rel[] = { "../.btf-cache", "btf" };
+	for (size_t i = 0; i < sizeof(rel) / sizeof(rel[0]); i++) {
+		char probe[PATH_MAX];
+		int len = snprintf(probe, sizeof(probe), "%s/%s/sqlite-sources.tsv",
+				   dir, rel[i]);
+		if (len < 0 || (size_t)len >= sizeof(probe))
+			continue;
+		if (access(probe, R_OK) != 0)
+			continue;
+
+		static char found[PATH_MAX];
+		len = snprintf(found, sizeof(found), "%s/%s", dir, rel[i]);
+		if (len < 0 || (size_t)len >= sizeof(found))
+			continue;
+		return found;
+	}
+	return NULL;
+}
 
 static volatile int exiting;
 static void sig_handler(int sig) { exiting = 1; }
@@ -458,7 +498,8 @@ static void usage(const char *prog)
 		"  --pid PID        trace this process (resolves its libsqlite3.so)\n"
 		"  --lib PATH       trace all processes using this libsqlite3.so / binary\n"
 		"  --btf-dir DIR    directory of bundled sqlite-<ver>.btf blobs\n"
-		"                   (default: $SQLITE_TRACE_BTF_DIR or %s)\n"
+		"                   (default: $SQLITE_TRACE_BTF_DIR, else the .btf-cache\n"
+		"                   next to the binary, else %s)\n"
 		"  --capture-values capture and print the REAL bound parameter values\n"
 		"                   (may include passwords/tokens/PII; text & blobs are\n"
 		"                   truncated to %d bytes, first %d params per statement)\n"
@@ -479,6 +520,8 @@ int main(int argc, char **argv)
 
 	init_boot_realtime_offset();
 	const char *btf_dir = getenv("SQLITE_TRACE_BTF_DIR");
+	if (!btf_dir)
+		btf_dir = btf_dir_next_to_exe();
 	if (!btf_dir)
 		btf_dir = DEFAULT_BTF_DIR;
 
