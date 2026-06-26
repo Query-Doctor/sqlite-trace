@@ -118,12 +118,7 @@ $(BUILD)/sqlite_demo_%: $(SRC)/sqlite_demo.c $(BUILD)/libsqlite3-%.so
 	$(CC) $(CFLAGS) $(SRC)/sqlite_demo.c -I$(SQLITE_SRC)/sqlite-amalgamation-$* \
 		-L$(BUILD) -l:libsqlite3-$*.so -Wl,-rpath,$(BUILD) -o $@
 
-# Fixture that runs a SQL statement well over 256 bytes, linked against 3.46.
-$(BUILD)/longq_demo: $(SRC)/longq_demo.c $(BUILD)/libsqlite3-3460100.so
-	$(CC) $(CFLAGS) $(SRC)/longq_demo.c -I$(SQLITE_SRC)/sqlite-amalgamation-3460100 \
-		-L$(BUILD) -l:libsqlite3-3460100.so -Wl,-rpath,$(BUILD) -o $@
-
-test-prereqs: $(SQL_TRACE) $(DETECT) $(BTF_DIR) libs $(BUILD)/longq_demo
+test-prereqs: $(SQL_TRACE) $(DETECT) $(BTF_DIR) libs
 
 test: test-prereqs run_tests.sh
 	BUILD=$(BUILD) ./run_tests.sh
