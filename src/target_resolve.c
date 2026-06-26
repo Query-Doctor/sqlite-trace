@@ -3,6 +3,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <gelf.h>
 #include "target_resolve.h"
 
@@ -47,19 +48,30 @@ int resolve_sqlite_file(int pid, char *out, size_t out_sz)
 	}
 	fclose(f);
 
+	/* The map path is the target's own view of its filesystem; for a process in
+	 * another mount namespace (a container) it is not openable from here. Reach
+	 * it through /proc/<pid>/root, which the kernel resolves into that namespace.
+	 * For a host process /proc/<pid>/root is just "/", so the path is unchanged. */
 	if (found[0]) {
-		strncpy(out, found, out_sz - 1);
-		out[out_sz - 1] = '\0';
-		return 0;
+		int n = snprintf(out, out_sz, "/proc/%d/root%s", pid, found);
+		return (n < 0 || (size_t)n >= out_sz) ? -1 : 0;
 	}
 
-	/* no libsqlite3.so mapped -> statically linked; use the executable */
+	/* no SQLite library mapped -> statically linked; use the executable. Hand
+	 * back the /proc/<pid>/exe symlink path itself rather than its readlink
+	 * target: opening the magic symlink resolves to the real inode regardless of
+	 * mount namespace (a container's /app/foo target string would not open from
+	 * here), and also works when the file was replaced or deleted. Confirm the
+	 * link resolves first so a bad PID still errors. */
 	char exe[64];
-	snprintf(exe, sizeof(exe), "/proc/%d/exe", pid);
-	ssize_t r = readlink(exe, out, out_sz - 1);
-	if (r < 0)
+	int n = snprintf(exe, sizeof(exe), "/proc/%d/exe", pid);
+	if (n < 0 || (size_t)n >= sizeof(exe))
 		return -1;
-	out[r] = '\0';
+	char tmp[PATH_MAX];
+	if (readlink(exe, tmp, sizeof(tmp) - 1) < 0)
+		return -1;
+	if ((size_t)snprintf(out, out_sz, "%s", exe) >= out_sz)
+		return -1;
 	return 0;
 }
 
