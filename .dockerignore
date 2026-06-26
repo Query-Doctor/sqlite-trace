@@ -1,0 +1,9 @@
+.git
+.venv
+build
+.btf-cache
+*.ndjson
+*.png
+scratch
+sqlite
+fixtures
